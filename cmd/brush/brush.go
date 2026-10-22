@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"slices"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -67,6 +68,9 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 	cntSkipSite := int64(0)
 	cntAddTorrents := int64(0)
 	cntDeleteTorrents := int64(0)
+	// Successful adds can precede their appearance in the client's snapshot.
+	pendingAdditions := map[string]int64{}
+	addedRootDirs := map[string]bool{}
 	var statDb *stats.StatDb
 	if config.Get().BrushEnableStats {
 		statDb, err = stats.NewDb(filepath.Join(config.ConfigDir, config.STATS_FILENAME))
@@ -75,10 +79,16 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 		}
 	}
 
+siteLoop:
 	for i, sitename := range sitenames {
 		siteInstance, err := site.CreateSite(sitename)
 		if err != nil {
 			log.Errorf("Failed to get instance of site %s: %v", sitename, err)
+			continue
+		}
+		if ready, reason := brushAssessmentReady(siteInstance); !ready {
+			log.Warnf("Skip site %s: %s", sitename, reason)
+			cntSkipSite++
 			continue
 		}
 		log.Printf("Brush client %s site %s", clientInstance.GetName(), sitename)
@@ -113,39 +123,39 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			log.Printf("Failed to get client %s torrents: %v ", clientInstance.GetName(), err)
 			continue
 		}
-	brushSiteOption := strategy.GetBrushSiteOptions(siteInstance, util.Now())
-	brushMaxTorrents := clientInstance.GetClientConfig().BrushMaxTorrents
-	if siteInstance.GetSiteConfig().BrushAllowAddTorrentsPercent != 0 {
-		p := float64(siteInstance.GetSiteConfig().BrushAllowAddTorrentsPercent) / 100.0
-		brushMaxTorrents = int64(p * float64(clientInstance.GetClientConfig().BrushMaxTorrents))
-	}
+		brushSiteOption := strategy.GetBrushSiteOptions(siteInstance, util.Now())
+		brushMaxTorrents := clientInstance.GetClientConfig().BrushMaxTorrents
+		if siteInstance.GetSiteConfig().BrushAllowAddTorrentsPercent != 0 {
+			p := float64(siteInstance.GetSiteConfig().BrushAllowAddTorrentsPercent) / 100.0
+			brushMaxTorrents = int64(p * float64(clientInstance.GetClientConfig().BrushMaxTorrents))
+		}
 
-	currentSiteTorrents := getTorrentsOfSite(clientTorrents, sitename)
-	currentTorrents := len(currentSiteTorrents)
-	brushSiteOption.AllowAddTorrents = brushMaxTorrents - int64(currentTorrents)
-	// Enforce per-site disk quota if configured
-    if siteInstance.GetSiteConfig().BrushMaxDiskSizeValue > 0 {
-        var siteTotalSize int64
-        for _, t := range currentSiteTorrents {
-            // Use total selected size to reflect disk occupancy/reservation
-            siteTotalSize += t.Size
-        }
-        if siteTotalSize >= siteInstance.GetSiteConfig().BrushMaxDiskSizeValue {
-            log.Printf("Site %s brush size %s reached limit %s; will remove slow torrents to add better ones",
-                sitename,
-                util.BytesSize(float64(siteTotalSize)),
-                util.BytesSize(float64(siteInstance.GetSiteConfig().BrushMaxDiskSizeValue)))
-        }
-        log.Printf("Site %s brush size %s / %s (%.0f%%). Torrents: %d / %d, allow %d",
-            sitename,
-            util.BytesSize(float64(siteTotalSize)),
-            util.BytesSize(float64(siteInstance.GetSiteConfig().BrushMaxDiskSizeValue)),
-            float64(siteTotalSize)*100/float64(siteInstance.GetSiteConfig().BrushMaxDiskSizeValue),
-            currentTorrents, brushMaxTorrents, brushSiteOption.AllowAddTorrents)
-    } else {
-        log.Printf("Site %s already have %d torrents, max %d, allow %d", sitename,
-            currentTorrents, brushMaxTorrents, brushSiteOption.AllowAddTorrents)
-    }
+		currentSiteTorrents := getTorrentsOfSite(clientTorrents, sitename)
+		currentTorrents := len(currentSiteTorrents)
+		brushSiteOption.AllowAddTorrents = brushMaxTorrents - int64(currentTorrents)
+		// Enforce per-site disk quota if configured
+		if siteInstance.GetSiteConfig().BrushMaxDiskSizeValue > 0 {
+			var siteTotalSize int64
+			for _, t := range currentSiteTorrents {
+				// Use total selected size to reflect disk occupancy/reservation
+				siteTotalSize += t.Size
+			}
+			if siteTotalSize >= siteInstance.GetSiteConfig().BrushMaxDiskSizeValue {
+				log.Printf("Site %s brush size %s reached limit %s; will remove slow torrents to add better ones",
+					sitename,
+					util.BytesSize(float64(siteTotalSize)),
+					util.BytesSize(float64(siteInstance.GetSiteConfig().BrushMaxDiskSizeValue)))
+			}
+			log.Printf("Site %s brush size %s / %s (%.0f%%). Torrents: %d / %d, allow %d",
+				sitename,
+				util.BytesSize(float64(siteTotalSize)),
+				util.BytesSize(float64(siteInstance.GetSiteConfig().BrushMaxDiskSizeValue)),
+				float64(siteTotalSize)*100/float64(siteInstance.GetSiteConfig().BrushMaxDiskSizeValue),
+				currentTorrents, brushMaxTorrents, brushSiteOption.AllowAddTorrents)
+		} else {
+			log.Printf("Site %s already have %d torrents, max %d, allow %d", sitename,
+				currentTorrents, brushMaxTorrents, brushSiteOption.AllowAddTorrents)
+		}
 		brushClientOption := strategy.GetBrushClientOptions(clientInstance)
 		log.Printf(
 			"Brush Options: minDiskSpace=%v, slowUploadSpeedTier=%v, torrentUploadSpeedLimit=%v/s,"+
@@ -180,16 +190,34 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			result.Msg,
 		)
 
+		// Recheck the current category, protection tags and NoDel immediately
+		// before executing a plan that may mutate existing torrents.
+		if !dryRun && len(result.DeleteTorrents)+len(result.StallTorrents)+len(result.ResumeTorrents)+len(result.ModifyTorrents) > 0 {
+			clientInstance.PurgeCache()
+			status, err = clientInstance.GetStatus()
+			if err != nil || status == nil {
+				log.Warnf("Skip site %s: cannot refresh client status before applying brush plan: %v", sitename, err)
+				continue
+			}
+			clientTorrents, err = clientInstance.GetTorrents("", config.BRUSH_CAT, true)
+			if err != nil {
+				log.Warnf("Skip site %s: cannot refresh brush torrents before applying plan: %v", sitename, err)
+				continue
+			}
+		}
+
 		// delete
 		var deleteTorrentStats []*stats.TorrentStat
 		var deleteTorrentInfoHashes []string
 		log.Printf("Delete torrents:")
 		for _, torrent := range result.DeleteTorrents {
-			clientTorrent := *util.FindInSlice(clientTorrents, func(t *client.Torrent) bool {
-				return t.InfoHash == torrent.InfoHash
-			})
+			if status.NoDel {
+				log.Warnf("Client %s is in NoDel status; skip planned deletions", clientInstance.GetName())
+				break
+			}
+			clientTorrent := findManagedBrushTorrent(clientTorrents, torrent.InfoHash)
 			// double check
-			if clientTorrent == nil || clientTorrent.Category != config.BRUSH_CAT {
+			if clientTorrent == nil {
 				log.Warnf("Invalid torrent deletion target: %s", torrent.InfoHash)
 				continue
 			}
@@ -216,79 +244,138 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			})
 			deleteTorrentInfoHashes = append(deleteTorrentInfoHashes, clientTorrent.InfoHash)
 		}
-		if !dryRun {
-			err := client.DeleteTorrentsAuto(clientInstance, deleteTorrentInfoHashes)
+		if !dryRun && !status.NoDel && len(deleteTorrentInfoHashes) > 0 {
+			allowed, err := executeBrushMutation(siteInstance, func() error {
+				var refreshErr error
+				deleteTorrentInfoHashes, refreshErr = refreshBrushMutationTargets(clientInstance, siteInstance, deleteTorrentInfoHashes, true)
+				if refreshErr != nil {
+					return refreshErr
+				}
+				deleteTorrentStats = slices.DeleteFunc(deleteTorrentStats, func(st *stats.TorrentStat) bool {
+					return !slices.Contains(deleteTorrentInfoHashes, st.InfoHash)
+				})
+				if len(deleteTorrentInfoHashes) == 0 {
+					return nil
+				}
+				return client.DeleteTorrentsAuto(clientInstance, deleteTorrentInfoHashes)
+			})
+			if !allowed {
+				log.Warnf("Skip site %s: %v", sitename, err)
+				cntSkipSite++
+				continue siteLoop
+			}
 			log.Printf("Delete torrents result: error=%v", err)
-				if err == nil {
-					cntDeleteTorrents += int64(len(deleteTorrentInfoHashes))
-					if statDb != nil {
-						statDb.AddTorrentStats(brushSiteOption.Now, 1, deleteTorrentStats)
+			if err == nil {
+				cntDeleteTorrents += int64(len(deleteTorrentInfoHashes))
+				if statDb != nil {
+					statDb.AddTorrentStats(brushSiteOption.Now, 1, deleteTorrentStats)
+				}
+				// Learn k_site from deleted torrents using lifetime avg upload speed and recorded demand at add time
+				for _, st := range deleteTorrentStats {
+					if st.Site == "" || st.Atime <= 0 {
+						continue
 					}
-					// Learn k_site from deleted torrents using lifetime avg upload speed and recorded demand at add time
-					for _, st := range deleteTorrentStats {
-						if st.Site == "" || st.Atime <= 0 {
-							continue
-						}
-						dur := brushSiteOption.Now - st.Atime
-						if dur <= 0 || st.Uploaded <= 0 {
-							continue
-						}
-						avgUp := st.Uploaded / dur
-						ct := *util.FindInSlice(clientTorrents, func(t *client.Torrent) bool { return t.InfoHash == st.InfoHash })
-						if ct == nil || ct.Meta == nil {
-							continue
-						}
-						dm := ct.Meta["bdm"]
-						if dm <= 0 {
-							continue
-						}
-						stats.LearnKSite(st.Site, st.Atime, dm, avgUp)
+					dur := brushSiteOption.Now - st.Atime
+					if dur <= 0 || st.Uploaded <= 0 {
+						continue
 					}
+					avgUp := st.Uploaded / dur
+					ct := findManagedBrushTorrent(clientTorrents, st.InfoHash)
+					if ct == nil || ct.Meta == nil {
+						continue
+					}
+					dm := ct.Meta["bdm"]
+					if dm <= 0 {
+						continue
+					}
+					stats.LearnKSite(st.Site, st.Atime, dm, avgUp)
 				}
 			}
+		}
 
 		// stall
 		for _, torrent := range result.StallTorrents {
+			if findManagedBrushTorrent(clientTorrents, torrent.InfoHash) == nil {
+				continue
+			}
 			log.Printf("Stall client %s torrent: %v / %v / %v",
 				clientInstance.GetName(), torrent.Name, torrent.InfoHash, torrent.Msg)
 			if dryRun {
 				continue
 			}
-			err := clientInstance.ModifyTorrent(torrent.InfoHash, &client.TorrentOption{
-				DownloadSpeedLimit: strategy.STALL_DOWNLOAD_SPEED,
-			}, torrent.Meta)
+			allowed, err := executeBrushMutation(siteInstance, func() error {
+				targets, err := refreshBrushMutationTargets(clientInstance, siteInstance, []string{torrent.InfoHash}, false)
+				if err != nil || len(targets) == 0 {
+					return err
+				}
+				return clientInstance.ModifyTorrent(torrent.InfoHash, &client.TorrentOption{
+					DownloadSpeedLimit: strategy.STALL_DOWNLOAD_SPEED,
+				}, torrent.Meta)
+			})
+			if !allowed {
+				log.Warnf("Skip site %s: %v", sitename, err)
+				cntSkipSite++
+				continue siteLoop
+			}
 			log.Printf("Stall torrent result: error=%v", err)
 		}
 
 		// resume
 		if len(result.ResumeTorrents) > 0 {
+			var resumeInfoHashes []string
 			for _, torrent := range result.ResumeTorrents {
+				if findManagedBrushTorrent(clientTorrents, torrent.InfoHash) == nil {
+					continue
+				}
+				resumeInfoHashes = append(resumeInfoHashes, torrent.InfoHash)
 				log.Printf("Resume client %s torrent: %v / %v / %v",
 					clientInstance.GetName(), torrent.Name, torrent.InfoHash, torrent.Msg)
 			}
-			if !dryRun {
-				err := clientInstance.ResumeTorrents(util.Map(result.ResumeTorrents,
-					func(t strategy.AlgorithmOperationTorrent) string {
-						return t.InfoHash
-					}))
+			if !dryRun && len(resumeInfoHashes) > 0 {
+				allowed, err := executeBrushMutation(siteInstance, func() error {
+					var refreshErr error
+					resumeInfoHashes, refreshErr = refreshBrushMutationTargets(clientInstance, siteInstance, resumeInfoHashes, false)
+					if refreshErr != nil || len(resumeInfoHashes) == 0 {
+						return refreshErr
+					}
+					return clientInstance.ResumeTorrents(resumeInfoHashes)
+				})
+				if !allowed {
+					log.Warnf("Skip site %s: %v", sitename, err)
+					cntSkipSite++
+					continue siteLoop
+				}
 				log.Printf("Resume torrents result: error=%v", err)
 			}
 		}
 
 		// modify
 		for _, torrent := range result.ModifyTorrents {
+			if findManagedBrushTorrent(clientTorrents, torrent.InfoHash) == nil {
+				continue
+			}
 			log.Printf("Modify client %s torrent: %v / %v / %v / %v ",
 				clientInstance.GetName(), torrent.Name, torrent.InfoHash, torrent.Msg, torrent.Meta)
 			if dryRun {
 				continue
 			}
-			err := clientInstance.ModifyTorrent(torrent.InfoHash, nil, torrent.Meta)
+			allowed, err := executeBrushMutation(siteInstance, func() error {
+				targets, err := refreshBrushMutationTargets(clientInstance, siteInstance, []string{torrent.InfoHash}, false)
+				if err != nil || len(targets) == 0 {
+					return err
+				}
+				return clientInstance.ModifyTorrent(torrent.InfoHash, nil, torrent.Meta)
+			})
+			if !allowed {
+				log.Warnf("Skip site %s: %v", sitename, err)
+				cntSkipSite++
+				continue siteLoop
+			}
 			log.Printf("Modify torrent result: error=%v", err)
 		}
 
 		// add
 		cndAddTorrents := 0
-		addedRootDirs := map[string]bool{}
 		for _, torrent := range result.AddTorrents {
 			log.Printf("Add site %s torrent to client %s: %s / %s / %v",
 				siteInstance.GetName(), clientInstance.GetName(), torrent.Name, torrent.Msg, torrent.Meta)
@@ -304,9 +391,27 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			if err != nil {
 				continue
 			}
-			pClientTorrent, _ := clientInstance.GetTorrent(tinfo.InfoHash)
-			if pClientTorrent != nil {
+			if pendingAdditions[tinfo.InfoHash] > 0 {
+				log.Printf("Already added in this brush batch. skip\n")
+				continue
+			}
+			currentStatus, snapshot, available, err := refreshBrushAdditionSpace(clientInstance, pendingAdditions, brushClientOption.MinDiskSpace)
+			if err != nil {
+				log.Warnf("Cannot refresh actual space before adding %s: %v", torrent.Name, err)
+				continue
+			}
+			if !force && currentStatus.NoAdd {
+				noadd = true
+				log.Warnf("Client %s is in NoAdd status; stop adding", clientInstance.GetName())
+				break
+			}
+			if slices.ContainsFunc(snapshot, func(t *client.Torrent) bool { return t != nil && t.InfoHash == tinfo.InfoHash }) {
 				log.Printf("Already existing in client. skip\n")
+				continue
+			}
+			if tinfo.Size <= 0 || tinfo.Size > available {
+				log.Warnf("Skip %s: actual torrent size %s exceeds confirmed available space %s after unfinished downloads and reserve", torrent.Name,
+					util.BytesSize(float64(tinfo.Size)), util.BytesSize(float64(available)))
 				continue
 			}
 			if addedRootDirs[tinfo.RootDir] || clientInstance.TorrentRootPathExists(tinfo.RootDir) {
@@ -321,21 +426,50 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			} else {
 				tags = append(tags, config.PUBLIC_TAG)
 			}
+			protectHR := brushAdditionNeedsHRProtection(siteInstance.GetSiteConfig(), torrent, siteTorrents)
+			if protectHR {
+				tags = append(tags, config.HR_TAG, config.TORRENT_NODEL_TAG)
+			}
+			if siteInstance.GetSiteConfig().UsesAssessment() {
+				// Only this newly admitted task receives handoff provenance. The
+				// execution gate below must still approve the latest site state.
+				tags = append(tags, client.AssessmentGraduatedBrushTag)
+			}
 			torrentOption := &client.TorrentOption{
-				Name:             torrent.Name,
-				Pause:            addPaused,
-				Category:         config.BRUSH_CAT,
-				Tags:             tags,
-				UploadSpeedLimit: siteInstance.GetSiteConfig().TorrentUploadSpeedLimitValue,
+				Name:                 torrent.Name,
+				Pause:                addPaused,
+				Category:             config.BRUSH_CAT,
+				Tags:                 tags,
+				UploadSpeedLimit:     siteInstance.GetSiteConfig().TorrentUploadSpeedLimitValue,
+				DisableSeedingLimits: protectHR,
 			}
 			if !dryRun {
-				err = clientInstance.AddTorrent(torrentdata, torrentOption, torrent.Meta)
+				allowed, addErr := executeBrushMutation(siteInstance, func() error {
+					if siteInstance.GetSiteConfig().UsesAssessment() {
+						latest, freshErr := verifyBrushAdditionSpace(clientInstance, pendingAdditions, brushClientOption.MinDiskSpace, tinfo, force)
+						if latest != nil && !force && latest.NoAdd {
+							noadd = true
+						}
+						if freshErr != nil {
+							return freshErr
+						}
+					}
+					return clientInstance.AddTorrent(torrentdata, torrentOption, torrent.Meta)
+				})
+				if !allowed {
+					log.Warnf("Skip site %s: %v", sitename, addErr)
+					cntSkipSite++
+					continue siteLoop
+				}
+				err = addErr
 				log.Printf("Add torrent result: error=%v", err)
 				if err == nil {
-					// Ideally, we should update local client cache to reflect the latest state,
-					// including the new added torrent. It requires a major re-work of client codes.
+					pendingAdditions[tinfo.InfoHash] = tinfo.Size
 					addedRootDirs[tinfo.RootDir] = true
 					cntAddTorrents++
+				}
+				if noadd {
+					break
 				}
 			}
 		}
@@ -383,4 +517,86 @@ func getTorrentsOfSite(torrents []*client.Torrent, siteName string) []*client.To
 		}
 	}
 	return ret
+}
+
+func findManagedBrushTorrent(torrents []*client.Torrent, infoHash string) *client.Torrent {
+	for _, torrent := range torrents {
+		if torrent != nil && torrent.InfoHash == infoHash && torrent.Category == config.BRUSH_CAT && !strategy.IsBrushProtected(torrent) {
+			return torrent
+		}
+	}
+	return nil
+}
+
+// A newly accepted torrent remains locally reserved until a fresh complete
+// snapshot includes it. At that point UnfinishedSize accounts for its remainder
+// and actual free space already reflects the bytes written to disk.
+func refreshBrushAdditionSpace(clientInstance client.Client, pending map[string]int64, reserve int64) (*client.Status, []*client.Torrent, int64, error) {
+	clientInstance.PurgeCache()
+	status, err := clientInstance.GetStatus()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if status == nil {
+		return nil, nil, 0, fmt.Errorf("client returned no status")
+	}
+	torrents, err := clientInstance.GetTorrents("", "", true)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for _, torrent := range torrents {
+		if torrent != nil {
+			delete(pending, torrent.InfoHash)
+		}
+	}
+	available := client.DownloadSpaceAvailable(status, reserve)
+	for _, size := range pending {
+		available = max(int64(0), available-max(int64(0), size))
+	}
+	return status, torrents, available, nil
+}
+
+func brushAdditionNeedsHRProtection(siteConfig *config.SiteConfigStruct, candidate strategy.AlgorithmAddTorrent, sourceTorrents []*site.Torrent) bool {
+	if siteConfig == nil {
+		return true
+	}
+	if !siteConfig.UsesAssessment() {
+		return false
+	}
+	if siteConfig.GlobalHnR {
+		return true
+	}
+	found := false
+	for _, torrent := range sourceTorrents {
+		if torrent != nil && torrent.DownloadUrl == candidate.DownloadUrl {
+			found = true
+			if torrent.HasHnR {
+				return true
+			}
+		}
+	}
+	return !found && siteConfig.BrushAllowHr
+}
+
+// verifyBrushAdditionSpace follows the final site proof with a fresh complete
+// client snapshot. Neither completed checks nor planned deletion proceeds are
+// reused as spendable space after the site request.
+func verifyBrushAdditionSpace(ci client.Client, pending map[string]int64, reserve int64, info *torrentutil.TorrentMeta, forceNoAdd bool) (*client.Status, error) {
+	status, torrents, available, err := refreshBrushAdditionSpace(ci, pending, reserve)
+	if err != nil {
+		return nil, fmt.Errorf("cannot refresh client space after assessment verification")
+	}
+	if !forceNoAdd && status.NoAdd {
+		return status, fmt.Errorf("client entered NoAdd after assessment verification")
+	}
+	if slices.ContainsFunc(torrents, func(t *client.Torrent) bool { return t != nil && t.InfoHash == info.InfoHash }) {
+		return status, fmt.Errorf("torrent already exists after assessment verification")
+	}
+	if info.Size <= 0 || info.Size > available {
+		return status, fmt.Errorf("insufficient confirmed client space after assessment verification")
+	}
+	if ci.TorrentRootPathExists(info.RootDir) {
+		return status, fmt.Errorf("torrent root path already exists after assessment verification")
+	}
+	return status, nil
 }

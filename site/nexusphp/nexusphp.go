@@ -33,8 +33,9 @@ type Site struct {
 	passkey          string
 	digitHashPasskey string
 	// 部分站点下载种子时需要提供验证参数：通过抓取并解析站点种子页面动态获取。但仅尝试1次，如果失败记录错误，下次不再重试。
-	dlExtraParamsErr     error
-	torrentsParserOption *TorrentsParserOption
+	dlExtraParamsErr          error
+	torrentsParserOption      *TorrentsParserOption
+	assessmentMetadataTimeout time.Duration
 }
 
 // Nexusphp default upload torrent form data:
@@ -178,6 +179,9 @@ func (npclient *Site) DownloadTorrent(torrentUrl string) (content []byte, filena
 	}
 	urlObj, err := url.Parse(torrentUrl)
 	if err != nil {
+		if npclient.SiteConfig.UsesAssessment() {
+			return nil, "", "", &site.AssessmentFetchError{Kind: site.AssessmentFetchTransport}
+		}
 		return nil, "", "", fmt.Errorf("invalid torrent url: %w", err)
 	}
 	id = parseTorrentIdFromUrl(torrentUrl, npclient.torrentsParserOption.idRegexp)
@@ -189,7 +193,11 @@ func (npclient *Site) DownloadTorrent(torrentUrl string) (content []byte, filena
 		content, filename, err = npclient.DownloadTorrentById(id)
 		return
 	}
-	content, filename, err = site.DownloadTorrentByUrl(npclient, npclient.HttpClient, torrentUrl, id)
+	if npclient.SiteConfig.UsesAssessment() {
+		content, filename, err = npclient.downloadAssessmentTorrent(torrentUrl, id)
+	} else {
+		content, filename, err = site.DownloadTorrentByUrl(npclient, npclient.HttpClient, torrentUrl, id)
+	}
 	return
 }
 
@@ -249,6 +257,9 @@ func (npclient *Site) DownloadTorrentById(id string) ([]byte, string, error) {
 			torrentUrl = strings.TrimSuffix(torrentUrl, "/")
 			torrentUrl += "/" + passkey
 		}
+	}
+	if npclient.SiteConfig.UsesAssessment() {
+		return npclient.downloadAssessmentTorrent(torrentUrl, id)
 	}
 	return site.DownloadTorrentByUrl(npclient, npclient.HttpClient, torrentUrl, id)
 }
@@ -364,13 +375,12 @@ func (npclient *Site) GetAllTorrents(sort string, desc bool, pageMarker string, 
 	torrentsPageUrl = util.AppendUrlQueryStringDelimiter(torrentsPageUrlObj.String())
 	pageStr := "page=" + fmt.Sprint(page)
 	now := util.Now()
-	doc, res, _err := util.GetUrlDocWithAzuretls(torrentsPageUrl+pageStr, npclient.HttpClient,
-		npclient.SiteConfig.Cookie, site.GetUa(npclient), npclient.GetDefaultHttpHeaders())
+	doc, res, _err := npclient.getTorrentListingPage(torrentsPageUrl + pageStr)
 	if !npclient.SiteConfig.AcceptAnyHttpStatus && _err != nil || doc == nil {
 		err = fmt.Errorf("failed to fetch torrents page dom: %w", _err)
 		return
 	}
-	if strings.Contains(res.Request.Url, "/login.php") {
+	if res != nil && res.Request != nil && strings.Contains(res.Request.Url, "/login.php") {
 		return nil, "", fmt.Errorf("not logined (cookie may has expired)")
 	}
 
@@ -393,60 +403,59 @@ labelLastPage:
 		page = lastPage
 		pageStr = "page=" + fmt.Sprint(page)
 		now = util.Now()
-		doc, res, _err = util.GetUrlDocWithAzuretls(torrentsPageUrl+pageStr, npclient.HttpClient,
-			npclient.SiteConfig.Cookie, site.GetUa(npclient), npclient.GetDefaultHttpHeaders())
+		doc, res, _err = npclient.getTorrentListingPage(torrentsPageUrl + pageStr)
 		if !npclient.SiteConfig.AcceptAnyHttpStatus && _err != nil || doc == nil {
 			err = fmt.Errorf("failed to fetch torrents page dom: %w", _err)
 			return
 		}
-		if strings.Contains(res.Request.Url, "/login.php") {
+		if res != nil && res.Request != nil && strings.Contains(res.Request.Url, "/login.php") {
 			err = fmt.Errorf("not logined (cookie may has expired)")
 			return
 		}
 	}
 
-    // Use site-specific parser overrides for special pages
-    opt := *npclient.torrentsParserOption
-    // hhanclub rescue.php 专用选择器（仅当访问 rescue 列表时启用）
-    isRescue := strings.Contains(torrentsPageUrl, "rescue.php") ||
-        strings.Contains(torrentsPageUrl, "type=rescue") ||
-        (res != nil && (strings.Contains(res.Request.Url, "/rescue.php") || strings.Contains(res.Request.Url, "type=rescue")))
-    if isRescue && (strings.EqualFold(npclient.Name, "hh") || strings.EqualFold(npclient.Name, "hhanclub")) {
-        opt.selectorTorrentsList = `.torrent-table-for-spider`
-        opt.selectorTorrentBlock = `.torrent-table-for-spider-info`
-        opt.selectorTorrent = `.torrent-info-text-name`
-        opt.selectorTorrentDetailsLink = `.torrent-info-text-name`
-        opt.selectorTorrentDownloadLink = `a[href*="/download.php?id="]`
-        opt.selectorTorrentSize = `.torrent-info-text-size`
-        opt.selectorTorrentTime = `.torrent-info-text-added`
-        opt.selectorTorrentSeeders = `.torrent-info-text-seeders`
-        opt.selectorTorrentLeechers = `.torrent-info-text-leechers`
-        opt.selectorTorrentSnatched = `.torrent-info-text-finished`
-    }
+	// Use site-specific parser overrides for special pages
+	opt := *npclient.torrentsParserOption
+	// hhanclub rescue.php 专用选择器（仅当访问 rescue 列表时启用）
+	isRescue := strings.Contains(torrentsPageUrl, "rescue.php") ||
+		strings.Contains(torrentsPageUrl, "type=rescue") ||
+		(res != nil && (strings.Contains(res.Request.Url, "/rescue.php") || strings.Contains(res.Request.Url, "type=rescue")))
+	if isRescue && (strings.EqualFold(npclient.Name, "hh") || strings.EqualFold(npclient.Name, "hhanclub")) {
+		opt.selectorTorrentsList = `.torrent-table-for-spider`
+		opt.selectorTorrentBlock = `.torrent-table-for-spider-info`
+		opt.selectorTorrent = `.torrent-info-text-name`
+		opt.selectorTorrentDetailsLink = `.torrent-info-text-name`
+		opt.selectorTorrentDownloadLink = `a[href*="/download.php?id="]`
+		opt.selectorTorrentSize = `.torrent-info-text-size`
+		opt.selectorTorrentTime = `.torrent-info-text-added`
+		opt.selectorTorrentSeeders = `.torrent-info-text-seeders`
+		opt.selectorTorrentLeechers = `.torrent-info-text-leechers`
+		opt.selectorTorrentSnatched = `.torrent-info-text-finished`
+	}
 
-    torrents, err = parseTorrents(doc, &opt, now, npclient.GetName())
-    if err != nil {
-        log.Tracef("Failed to get torrents from doc: %v", err)
-        return
-    }
-    // Keep passkey / cuhash extraction behavior consistent with parseTorrentsFromDoc()
-    if (npclient.SiteConfig.UsePasskey && npclient.passkey == "" ||
-        npclient.SiteConfig.UseCuhash && npclient.cuhash == "") &&
-        len(torrents) > 0 && torrents[0].DownloadUrl != "" {
-        if urlObj, e := url.Parse(torrents[0].DownloadUrl); e == nil {
-            q := urlObj.Query()
-            if npclient.SiteConfig.UseCuhash {
-                cuhash := q.Get("cuhash")
-                log.Debugf("Update site %s cuhash=%s", npclient.Name, cuhash)
-                npclient.cuhash = cuhash
-            }
-            if npclient.SiteConfig.UsePasskey {
-                passkey := q.Get("passkey")
-                log.Debugf("Update site %s passkey=%s", npclient.Name, passkey)
-                npclient.passkey = passkey
-            }
-        }
-    }
+	torrents, err = parseTorrents(doc, &opt, now, npclient.GetName())
+	if err != nil {
+		log.Tracef("Failed to get torrents from doc: %v", err)
+		return
+	}
+	// Keep passkey / cuhash extraction behavior consistent with parseTorrentsFromDoc()
+	if (npclient.SiteConfig.UsePasskey && npclient.passkey == "" ||
+		npclient.SiteConfig.UseCuhash && npclient.cuhash == "") &&
+		len(torrents) > 0 && torrents[0].DownloadUrl != "" {
+		if urlObj, e := url.Parse(torrents[0].DownloadUrl); e == nil {
+			q := urlObj.Query()
+			if npclient.SiteConfig.UseCuhash {
+				cuhash := q.Get("cuhash")
+				log.Debugf("Update site %s cuhash=%s", npclient.Name, cuhash)
+				npclient.cuhash = cuhash
+			}
+			if npclient.SiteConfig.UsePasskey {
+				passkey := q.Get("passkey")
+				log.Debugf("Update site %s passkey=%s", npclient.Name, passkey)
+				npclient.passkey = passkey
+			}
+		}
+	}
 	// 部分站点（如蝴蝶）有 bug，分页栏的最后一页内容有时是空的
 	if pageMarker == "" && lastPage > 1 && len(torrents) == 0 {
 		lastPage--
@@ -496,16 +505,14 @@ func (npclient *Site) sync() error {
 		url = DEFAULT_TORRENTS_URL
 	}
 	url = npclient.SiteConfig.ParseSiteUrl(url, false)
-	doc, res, err := util.GetUrlDocWithAzuretls(url, npclient.HttpClient,
-		npclient.SiteConfig.Cookie, site.GetUa(npclient), npclient.GetDefaultHttpHeaders())
+	doc, res, err := npclient.getTorrentListingPage(url)
 	if !npclient.SiteConfig.AcceptAnyHttpStatus && err != nil || doc == nil {
 		return fmt.Errorf("failed to get site page dom: %w", err)
 	}
-	if strings.Contains(res.Request.Url, "/login.php") {
+	if res != nil && res.Request != nil && strings.Contains(res.Request.Url, "/login.php") {
 		return fmt.Errorf("not logined (cookie may has expired)")
 	}
 	html := doc.Find("html")
-	npclient.datatime = util.Now()
 
 	siteStatus := &site.Status{}
 	selectorUserInfo := npclient.SiteConfig.SelectorUserInfo
@@ -551,6 +558,14 @@ func (npclient *Site) sync() error {
 		s, _ := util.RAMInBytes(sstr)
 		siteStatus.UserDownloaded = s
 	}
+	if npclient.SiteConfig.UsesAssessment() {
+		uploaded, downloaded, err := parseAssessmentAccountTraffic(html, infoTxt,
+			npclient.SiteConfig.SelectorUserInfoUploaded, npclient.SiteConfig.SelectorUserInfoDownloaded)
+		if err != nil {
+			return err
+		}
+		siteStatus.UserUploaded, siteStatus.UserDownloaded = uploaded, downloaded
+	}
 
 	if npclient.SiteConfig.SelectorUserInfoUserName != "" {
 		siteStatus.UserName = util.DomSelectorText(html, npclient.SiteConfig.SelectorUserInfoUserName)
@@ -565,14 +580,19 @@ func (npclient *Site) sync() error {
 			return []any{"Site GetStatus got no data, possible a parser error"}
 		})
 	}
-	npclient.siteStatus = siteStatus
-
-	torrents, err := npclient.parseTorrentsFromDoc(doc, npclient.datatime)
+	observedAt := util.Now()
+	torrents, err := npclient.parseTorrentsFromDoc(doc, observedAt)
 	if err != nil {
+		if npclient.SiteConfig.UsesAssessment() {
+			return fmt.Errorf("assessment torrent listing cannot be parsed")
+		}
 		log.Errorf("failed to parse site page torrents: %v", err)
 	} else {
 		npclient.latestTorrents = torrents
 	}
+	// Failed assessment account or listing parses must not cache partial state.
+	npclient.datatime = observedAt
+	npclient.siteStatus = siteStatus
 	return nil
 }
 

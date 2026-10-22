@@ -227,6 +227,9 @@ ptool brush <client> <site>... [flags]
 ptool brush local mteam
 ```
 
+新增按账号启用的[公用新手考核流程](docs/assessment.md)，目前提供 [NicePT 适配器](docs/nicept-assessment.md)：`ptool assessment local nicept`。未启用的账号继续走原刷流；启用后必须全部考核通过且期限结束，才允许普通刷流处理新任务。
+NicePT 适配器按全站 H&R 保留种子、读取站点考核进度，并在分享率和空间预算允许时补足计费下载目标。
+
 选种（选择新种子添加到 BT 客户端）规则：
 
 - 不会选择有以下任意特征的种子：不免费、存在 HnR 考查、免费时间临近截止。

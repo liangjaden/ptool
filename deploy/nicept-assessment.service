@@ -1,0 +1,14 @@
+[Unit]
+Description=NicePT protected newcomer assessment cycle
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+WorkingDirectory=/home/workplace
+ExecStart=/home/workplace/ptool assessment local nicept --timeout 30 --metadata-timeout 60s --lock-wait 5m
+TimeoutStartSec=15min
+StandardOutput=journal
+StandardError=journal

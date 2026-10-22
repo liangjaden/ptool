@@ -2,7 +2,9 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/natefinch/atomic"
@@ -24,30 +27,30 @@ import (
 )
 
 const (
-	METADATA_ARRAY_KEYS        = "tags,narrator"
-	BRUSH_CAT                  = "_brush"
-	SEEDING_CAT                = "_seeding"
-	FALLBACK_CAT               = "Others" // --add-category-auto fallback category if does NOT match with any site
-	DYNAMIC_SEEDING_CAT_PREFIX = "dynamic-seeding-"
+	METADATA_ARRAY_KEYS         = "tags,narrator"
+	BRUSH_CAT                   = "_brush"
+	SEEDING_CAT                 = "_seeding"
+	FALLBACK_CAT                = "Others" // --add-category-auto fallback category if does NOT match with any site
+	DYNAMIC_SEEDING_CAT_PREFIX  = "dynamic-seeding-"
 	OFFICIAL_SEEDING_CAT_PREFIX = "official-seeding-"
-	XSEED_TAG                  = "_xseed"
-	NOADD_TAG                  = "_noadd"
-	NODEL_TAG                  = "_nodel"
-	TORRENT_NODEL_TAG          = "nodel"
-	INVALID_TRACKER_TAG_PREFIX = "_invalid_tracker_"
-	TRANSFERRED_TAG            = "_transferred" // transferred to another client
-	NOXSEED_TAG                = "noxseed"      // BT 客户端里含有此 tag 的种子不会被辅种
-	HR_TAG                     = "_hr"
-	PRIVATE_TAG                = "_private"
-	PUBLIC_TAG                 = "_public"
-	STATS_FILENAME             = "ptool_stats.txt"
-	HISTORY_FILENAME           = "ptool_history"
-	SITE_TORRENTS_WIDTH        = 120 // min width for printing site torrents
-	CLIENT_TORRENTS_WIDTH      = 120 // min width for printing client torrents
-	GLOBAL_INTERNAL_LOCK_FILE  = "ptool.lock"
-	GLOBAL_LOCK_FILE           = "ptool-global.lock"
-	CLIENT_LOCK_FILE           = "client-%s.lock"
-	EXAMPLE_CONFIG_FILE        = "ptool.example" // .toml , .yaml
+	XSEED_TAG                   = "_xseed"
+	NOADD_TAG                   = "_noadd"
+	NODEL_TAG                   = "_nodel"
+	TORRENT_NODEL_TAG           = "nodel"
+	INVALID_TRACKER_TAG_PREFIX  = "_invalid_tracker_"
+	TRANSFERRED_TAG             = "_transferred" // transferred to another client
+	NOXSEED_TAG                 = "noxseed"      // BT 客户端里含有此 tag 的种子不会被辅种
+	HR_TAG                      = "_hr"
+	PRIVATE_TAG                 = "_private"
+	PUBLIC_TAG                  = "_public"
+	STATS_FILENAME              = "ptool_stats.txt"
+	HISTORY_FILENAME            = "ptool_history"
+	SITE_TORRENTS_WIDTH         = 120 // min width for printing site torrents
+	CLIENT_TORRENTS_WIDTH       = 120 // min width for printing client torrents
+	GLOBAL_INTERNAL_LOCK_FILE   = "ptool.lock"
+	GLOBAL_LOCK_FILE            = "ptool-global.lock"
+	CLIENT_LOCK_FILE            = "client-%s.lock"
+	EXAMPLE_CONFIG_FILE         = "ptool.example" // .toml , .yaml
 
 	DEFAULT_EXPORT_TORRENT_RENAME = "{{.name128}}.{{.infohash16}}.torrent"
 	// New iyuu API.
@@ -128,130 +131,132 @@ type ClientConfigStruct struct {
 }
 
 type SiteConfigStruct struct {
-	Type                           string     `yaml:"type"`
-	Name                           string     `yaml:"name"`
-	Aliases                        []string   // for internal use only
-	Comment                        string     `yaml:"comment"`
-	Disabled                       bool       `yaml:"disabled"`
-	Hidden                         bool       `yaml:"hidden"` // exclude from default groups (like "_all")
-	Dead                           bool       `yaml:"dead"`   // site is (currently) dead.
-	Url                            string     `yaml:"url"`
-	Domains                        []string   `yaml:"domains"` // other site domains (do not include subdomain part)
-	TorrentsUrl                    string     `yaml:"torrentsUrl"`
-	SearchUrl                      string     `yaml:"searchUrl"`
-	DynamicSeedingTorrentsUrl      string     `yaml:"dynamicSeedingTorrentsUrl"`
-	DynamicSeedingExcludes         []string   `yaml:"dynamicSeedingExcludes"`
-	DynamicSeedingSize             string     `yaml:"dynamicSeedingSize"`
-	DynamicSeedingTorrentMinSize   string     `yaml:"dynamicSeedingTorrentMinSize"`
-	DynamicSeedingTorrentMaxSize   string     `yaml:"dynamicSeedingTorrentMaxSize"`
-    DynamicSeedingMaxScan          int64      `yaml:"dynamicSeedingMaxScan"`
-    DynamicSeedingMinSeeders       int64      `yaml:"dynamicSeedingMinSeeders"`
-    DynamicSeedingMaxSeeders       int64      `yaml:"dynamicSeedingMaxSeeders"`
-    DynamicSeedingReplaceSeeders   int64      `yaml:"dynamicSeedingReplaceSeeders"`
-    // Max number of concurrent downloading torrents for dynamic seeding (per-site)
-    DynamicSeedingMaxDownloadingTorrents int64 `yaml:"dynamicSeedingMaxDownloadingTorrents"`
+	Type                         string   `yaml:"type"`
+	Name                         string   `yaml:"name"`
+	Aliases                      []string // for internal use only
+	Comment                      string   `yaml:"comment"`
+	Disabled                     bool     `yaml:"disabled"`
+	Hidden                       bool     `yaml:"hidden"` // exclude from default groups (like "_all")
+	Dead                         bool     `yaml:"dead"`   // site is (currently) dead.
+	Url                          string   `yaml:"url"`
+	Domains                      []string `yaml:"domains"` // other site domains (do not include subdomain part)
+	TorrentsUrl                  string   `yaml:"torrentsUrl"`
+	SearchUrl                    string   `yaml:"searchUrl"`
+	DynamicSeedingTorrentsUrl    string   `yaml:"dynamicSeedingTorrentsUrl"`
+	DynamicSeedingExcludes       []string `yaml:"dynamicSeedingExcludes"`
+	DynamicSeedingSize           string   `yaml:"dynamicSeedingSize"`
+	DynamicSeedingTorrentMinSize string   `yaml:"dynamicSeedingTorrentMinSize"`
+	DynamicSeedingTorrentMaxSize string   `yaml:"dynamicSeedingTorrentMaxSize"`
+	DynamicSeedingMaxScan        int64    `yaml:"dynamicSeedingMaxScan"`
+	DynamicSeedingMinSeeders     int64    `yaml:"dynamicSeedingMinSeeders"`
+	DynamicSeedingMaxSeeders     int64    `yaml:"dynamicSeedingMaxSeeders"`
+	DynamicSeedingReplaceSeeders int64    `yaml:"dynamicSeedingReplaceSeeders"`
+	// Max number of concurrent downloading torrents for dynamic seeding (per-site)
+	DynamicSeedingMaxDownloadingTorrents int64 `yaml:"dynamicSeedingMaxDownloadingTorrents"`
 
 	// Official seeding configs
-    OfficialSeedingTorrentsUrl    string `yaml:"officialSeedingTorrentsUrl"`
-    OfficialSeedingSize           string `yaml:"officialSeedingSize"`
-    OfficialSeedingTorrentMaxSize string `yaml:"officialSeedingTorrentMaxSize"`
-    OfficialSeedingTorrentMinSize string `yaml:"officialSeedingTorrentMinSize"`
-    OfficialSeedingMember         int64  `yaml:"officialSeedingMember"`
-    OfficialSeedingOnlyFree       bool   `yaml:"officialSeedingOnlyFree"`
-    // Max number of concurrent downloading torrents for official seeding (per-site)
-    OfficialSeedingMaxDownloadingTorrents int64 `yaml:"officialSeedingMaxDownloadingTorrents"`
-	SearchQueryVariable            string     `yaml:"searchQueryVariable"`
-	TorrentsExtraUrls              []string   `yaml:"torrentsExtraUrls"`
-	Cookie                         string     `yaml:"cookie"`
-	UserAgent                      string     `yaml:"userAgent"`
-	Impersonate                    string     `yaml:"impersonate"`
-	HttpHeaders                    [][]string `yaml:"httpHeaders"`
-	Ja3                            string     `yaml:"ja3"`
-	Timeout                        int64      `yaml:"timeout"`
-	H2Fingerprint                  string     `yaml:"h2Fingerprint"`
-	Proxy                          string     `yaml:"proxy"`
-	Insecure                       bool       `yaml:"insecure"` // 访问站点时强制跳过TLS证书安全校验
-	Secure                         bool       `yaml:"secure"`   // 访问站点时强制TLS证书安全校验
-	TorrentUploadSpeedLimit        string     `yaml:"torrentUploadSpeedLimit"`
-	GlobalHnR                      bool       `yaml:"globalHnR"`
-	Timezone                       string     `yaml:"timezone"`
-	BrushTorrentMinSizeLimit       string     `yaml:"brushTorrentMinSizeLimit"`
-	BrushTorrentMaxSizeLimit       string     `yaml:"brushTorrentMaxSizeLimit"`
-	BrushAllowNoneFree             bool       `yaml:"brushAllowNoneFree"`
-	BrushAllowPaid                 bool       `yaml:"brushAllowPaid"`
-	BrushAllowHr                   bool       `yaml:"brushAllowHr"`
-	BrushAllowZeroSeeders          bool       `yaml:"brushAllowZeroSeeders"`
-	BrushExcludes                  []string   `yaml:"brushExcludes"`
-	BrushExcludeTags               []string   `yaml:"brushExcludeTags"`
-    BrushAcceptAnyFree             bool       `yaml:"brushAcceptAnyFree"`
-    // Limit total disk size occupied by this site's brush torrents. Empty => no limit
-    BrushMaxDiskSize               string     `yaml:"brushMaxDiskSize"`
+	OfficialSeedingTorrentsUrl    string `yaml:"officialSeedingTorrentsUrl"`
+	OfficialSeedingSize           string `yaml:"officialSeedingSize"`
+	OfficialSeedingTorrentMaxSize string `yaml:"officialSeedingTorrentMaxSize"`
+	OfficialSeedingTorrentMinSize string `yaml:"officialSeedingTorrentMinSize"`
+	OfficialSeedingMember         int64  `yaml:"officialSeedingMember"`
+	OfficialSeedingOnlyFree       bool   `yaml:"officialSeedingOnlyFree"`
+	// Max number of concurrent downloading torrents for official seeding (per-site)
+	OfficialSeedingMaxDownloadingTorrents int64      `yaml:"officialSeedingMaxDownloadingTorrents"`
+	SearchQueryVariable                   string     `yaml:"searchQueryVariable"`
+	TorrentsExtraUrls                     []string   `yaml:"torrentsExtraUrls"`
+	Cookie                                string     `yaml:"cookie"`
+	UserAgent                             string     `yaml:"userAgent"`
+	Impersonate                           string     `yaml:"impersonate"`
+	HttpHeaders                           [][]string `yaml:"httpHeaders"`
+	Ja3                                   string     `yaml:"ja3"`
+	Timeout                               int64      `yaml:"timeout"`
+	H2Fingerprint                         string     `yaml:"h2Fingerprint"`
+	Proxy                                 string     `yaml:"proxy"`
+	Insecure                              bool       `yaml:"insecure"` // 访问站点时强制跳过TLS证书安全校验
+	Secure                                bool       `yaml:"secure"`   // 访问站点时强制TLS证书安全校验
+	TorrentUploadSpeedLimit               string     `yaml:"torrentUploadSpeedLimit"`
+	GlobalHnR                             bool       `yaml:"globalHnR"`
+	AssessmentEnabled                     bool       `yaml:"assessmentEnabled"` // opt into assessment lifecycle before normal brushing
+	AssessmentOnly                        bool       `yaml:"assessmentOnly"`    // legacy spelling of assessmentEnabled
+	Timezone                              string     `yaml:"timezone"`
+	BrushTorrentMinSizeLimit              string     `yaml:"brushTorrentMinSizeLimit"`
+	BrushTorrentMaxSizeLimit              string     `yaml:"brushTorrentMaxSizeLimit"`
+	BrushAllowNoneFree                    bool       `yaml:"brushAllowNoneFree"`
+	BrushAllowPaid                        bool       `yaml:"brushAllowPaid"`
+	BrushAllowHr                          bool       `yaml:"brushAllowHr"`
+	BrushAllowZeroSeeders                 bool       `yaml:"brushAllowZeroSeeders"`
+	BrushExcludes                         []string   `yaml:"brushExcludes"`
+	BrushExcludeTags                      []string   `yaml:"brushExcludeTags"`
+	BrushAcceptAnyFree                    bool       `yaml:"brushAcceptAnyFree"`
+	// Limit total disk size occupied by this site's brush torrents. Empty => no limit
+	BrushMaxDiskSize string `yaml:"brushMaxDiskSize"`
 
-    // Brush scoring control and parameters
-    // If not set or not "v2", falls back to legacy v1 scoring.
-    BrushScoreVersion              string     `yaml:"brushScoreVersion"`
-    // The following parameters only take effect when BrushScoreVersion == "v2".
-    // Demand factor params
-    BrushScoreDemandAlpha          float64    `yaml:"brushScoreDemandAlpha"`
-    BrushScoreDemandMax            float64    `yaml:"brushScoreDemandMax"`
-    // Age factor params (seconds)
-    BrushScoreAgeT0Seconds         int64      `yaml:"brushScoreAgeT0Seconds"`
-    BrushScoreAgeTauSeconds        int64      `yaml:"brushScoreAgeTauSeconds"`
-    BrushScoreAgeTauStrictSeconds  int64      `yaml:"brushScoreAgeTauStrictSeconds"`
-    // Size factor breakpoints (GiB) and scores
-    BrushScoreSizeBpSmallGiB       float64    `yaml:"brushScoreSizeBpSmallGiB"`
-    BrushScoreSizeBpIdealMinGiB    float64    `yaml:"brushScoreSizeBpIdealMinGiB"`
-    BrushScoreSizeBpIdealMaxGiB    float64    `yaml:"brushScoreSizeBpIdealMaxGiB"`
-    BrushScoreSizeBpMedMaxGiB      float64    `yaml:"brushScoreSizeBpMedMaxGiB"`
-    BrushScoreSizeBpLargeMaxGiB    float64    `yaml:"brushScoreSizeBpLargeMaxGiB"`
-    BrushScoreSizeScoreTiny        float64    `yaml:"brushScoreSizeScoreTiny"`
-    BrushScoreSizeScoreIdeal       float64    `yaml:"brushScoreSizeScoreIdeal"`
-    BrushScoreSizeScoreMed         float64    `yaml:"brushScoreSizeScoreMed"`
-    BrushScoreSizeScoreLarge       float64    `yaml:"brushScoreSizeScoreLarge"`
-    BrushScoreSizeScoreHuge        float64    `yaml:"brushScoreSizeScoreHuge"`
-    // Huge pack extra boost
-    BrushScoreHugeLBoost1          int64      `yaml:"brushScoreHugeLBoost1"`
-    BrushScoreHugeLBoost2          int64      `yaml:"brushScoreHugeLBoost2"`
-    BrushScoreHugeLBoost3          int64      `yaml:"brushScoreHugeLBoost3"`
-    BrushScoreHugeBoost1           float64    `yaml:"brushScoreHugeBoost1"`
-    BrushScoreHugeBoost2           float64    `yaml:"brushScoreHugeBoost2"`
-    BrushScoreHugeBoost3           float64    `yaml:"brushScoreHugeBoost3"`
-    // Discount factor window (seconds)
-    BrushScoreDiscountWindowSeconds int64     `yaml:"brushScoreDiscountWindowSeconds"`
-    // Non-free penalty
-    BrushScoreNonfreePenalty       float64    `yaml:"brushScoreNonfreePenalty"`
-    // Snatch smoothing / add weight
-    BrushScoreSnatchK              float64    `yaml:"brushScoreSnatchK"`
-    BrushScoreSnatchAdd            float64    `yaml:"brushScoreSnatchAdd"`
-    // Composition weights
-    BrushScoreWeightsDemand        float64    `yaml:"brushScoreWeightsDemand"`
-    BrushScoreWeightsAge           float64    `yaml:"brushScoreWeightsAge"`
-    BrushScoreWeightsSize          float64    `yaml:"brushScoreWeightsSize"`
-    BrushScoreWeightsDiscount      float64    `yaml:"brushScoreWeightsDiscount"`
-	SelectorTorrentsListHeader     string     `yaml:"selectorTorrentsListHeader"`
-	SelectorTorrentsList           string     `yaml:"selectorTorrentsList"`
-	SelectorTorrentBlock           string     `yaml:"selectorTorrentBlock"` // dom block of a torrent in list
-	SelectorTorrent                string     `yaml:"selectorTorrent"`
-	SelectorTorrentDownloadLink    string     `yaml:"selectorTorrentDownloadLink"`
-	SelectorTorrentDetailsLink     string     `yaml:"selectorTorrentDetailsLink"`
-	SelectorTorrentTime            string     `yaml:"selectorTorrentTime"`
-	SelectorTorrentSeeders         string     `yaml:"selectorTorrentSeeders"`
-	SelectorTorrentLeechers        string     `yaml:"selectorTorrentLeechers"`
-	SelectorTorrentSnatched        string     `yaml:"selectorTorrentSnatched"`
-	SelectorTorrentSize            string     `yaml:"selectorTorrentSize"`
-	SelectorTorrentActive          string     `yaml:"selectorTorrentActive"`        // Is or was active
-	SelectorTorrentCurrentActive   string     `yaml:"selectorTorrentCurrentActive"` // Is currently active
-	SelectorTorrentFree            string     `yaml:"selectorTorrentFree"`
-	SelectorTorrentNoTraffic       string     `yaml:"selectorTorrentNoTraffic"`
-	SelectorTorrentNeutral         string     `yaml:"selectorTorrentNeutral"`
-	SelectorTorrentHnR             string     `yaml:"selectorTorrentHnR"`
-	SelectorTorrentPaid            string     `yaml:"selectorTorrentPaid"`
-	SelectorTorrentDiscountEndTime string     `yaml:"selectorTorrentDiscountEndTime"`
-	SelectorUserInfo               string     `yaml:"selectorUserInfo"`
-	SelectorUserInfoUserName       string     `yaml:"selectorUserInfoUserName"`
-	SelectorUserInfoUploaded       string     `yaml:"selectorUserInfoUploaded"`
-	SelectorUserInfoDownloaded     string     `yaml:"selectorUserInfoDownloaded"`
-	ImageUploadUrl                 string     `yaml:"imageUploadUrl"`
+	// Brush scoring control and parameters
+	// If not set or not "v2", falls back to legacy v1 scoring.
+	BrushScoreVersion string `yaml:"brushScoreVersion"`
+	// The following parameters only take effect when BrushScoreVersion == "v2".
+	// Demand factor params
+	BrushScoreDemandAlpha float64 `yaml:"brushScoreDemandAlpha"`
+	BrushScoreDemandMax   float64 `yaml:"brushScoreDemandMax"`
+	// Age factor params (seconds)
+	BrushScoreAgeT0Seconds        int64 `yaml:"brushScoreAgeT0Seconds"`
+	BrushScoreAgeTauSeconds       int64 `yaml:"brushScoreAgeTauSeconds"`
+	BrushScoreAgeTauStrictSeconds int64 `yaml:"brushScoreAgeTauStrictSeconds"`
+	// Size factor breakpoints (GiB) and scores
+	BrushScoreSizeBpSmallGiB    float64 `yaml:"brushScoreSizeBpSmallGiB"`
+	BrushScoreSizeBpIdealMinGiB float64 `yaml:"brushScoreSizeBpIdealMinGiB"`
+	BrushScoreSizeBpIdealMaxGiB float64 `yaml:"brushScoreSizeBpIdealMaxGiB"`
+	BrushScoreSizeBpMedMaxGiB   float64 `yaml:"brushScoreSizeBpMedMaxGiB"`
+	BrushScoreSizeBpLargeMaxGiB float64 `yaml:"brushScoreSizeBpLargeMaxGiB"`
+	BrushScoreSizeScoreTiny     float64 `yaml:"brushScoreSizeScoreTiny"`
+	BrushScoreSizeScoreIdeal    float64 `yaml:"brushScoreSizeScoreIdeal"`
+	BrushScoreSizeScoreMed      float64 `yaml:"brushScoreSizeScoreMed"`
+	BrushScoreSizeScoreLarge    float64 `yaml:"brushScoreSizeScoreLarge"`
+	BrushScoreSizeScoreHuge     float64 `yaml:"brushScoreSizeScoreHuge"`
+	// Huge pack extra boost
+	BrushScoreHugeLBoost1 int64   `yaml:"brushScoreHugeLBoost1"`
+	BrushScoreHugeLBoost2 int64   `yaml:"brushScoreHugeLBoost2"`
+	BrushScoreHugeLBoost3 int64   `yaml:"brushScoreHugeLBoost3"`
+	BrushScoreHugeBoost1  float64 `yaml:"brushScoreHugeBoost1"`
+	BrushScoreHugeBoost2  float64 `yaml:"brushScoreHugeBoost2"`
+	BrushScoreHugeBoost3  float64 `yaml:"brushScoreHugeBoost3"`
+	// Discount factor window (seconds)
+	BrushScoreDiscountWindowSeconds int64 `yaml:"brushScoreDiscountWindowSeconds"`
+	// Non-free penalty
+	BrushScoreNonfreePenalty float64 `yaml:"brushScoreNonfreePenalty"`
+	// Snatch smoothing / add weight
+	BrushScoreSnatchK   float64 `yaml:"brushScoreSnatchK"`
+	BrushScoreSnatchAdd float64 `yaml:"brushScoreSnatchAdd"`
+	// Composition weights
+	BrushScoreWeightsDemand        float64 `yaml:"brushScoreWeightsDemand"`
+	BrushScoreWeightsAge           float64 `yaml:"brushScoreWeightsAge"`
+	BrushScoreWeightsSize          float64 `yaml:"brushScoreWeightsSize"`
+	BrushScoreWeightsDiscount      float64 `yaml:"brushScoreWeightsDiscount"`
+	SelectorTorrentsListHeader     string  `yaml:"selectorTorrentsListHeader"`
+	SelectorTorrentsList           string  `yaml:"selectorTorrentsList"`
+	SelectorTorrentBlock           string  `yaml:"selectorTorrentBlock"` // dom block of a torrent in list
+	SelectorTorrent                string  `yaml:"selectorTorrent"`
+	SelectorTorrentDownloadLink    string  `yaml:"selectorTorrentDownloadLink"`
+	SelectorTorrentDetailsLink     string  `yaml:"selectorTorrentDetailsLink"`
+	SelectorTorrentTime            string  `yaml:"selectorTorrentTime"`
+	SelectorTorrentSeeders         string  `yaml:"selectorTorrentSeeders"`
+	SelectorTorrentLeechers        string  `yaml:"selectorTorrentLeechers"`
+	SelectorTorrentSnatched        string  `yaml:"selectorTorrentSnatched"`
+	SelectorTorrentSize            string  `yaml:"selectorTorrentSize"`
+	SelectorTorrentActive          string  `yaml:"selectorTorrentActive"`        // Is or was active
+	SelectorTorrentCurrentActive   string  `yaml:"selectorTorrentCurrentActive"` // Is currently active
+	SelectorTorrentFree            string  `yaml:"selectorTorrentFree"`
+	SelectorTorrentNoTraffic       string  `yaml:"selectorTorrentNoTraffic"`
+	SelectorTorrentNeutral         string  `yaml:"selectorTorrentNeutral"`
+	SelectorTorrentHnR             string  `yaml:"selectorTorrentHnR"`
+	SelectorTorrentPaid            string  `yaml:"selectorTorrentPaid"`
+	SelectorTorrentDiscountEndTime string  `yaml:"selectorTorrentDiscountEndTime"`
+	SelectorUserInfo               string  `yaml:"selectorUserInfo"`
+	SelectorUserInfoUserName       string  `yaml:"selectorUserInfoUserName"`
+	SelectorUserInfoUploaded       string  `yaml:"selectorUserInfoUploaded"`
+	SelectorUserInfoDownloaded     string  `yaml:"selectorUserInfoDownloaded"`
+	ImageUploadUrl                 string  `yaml:"imageUploadUrl"`
 	// Additional post payload when uploading image, query string format.
 	// E.g. "foo=a&bar=b".
 	ImageUploadPayload   string     `yaml:"imageUploadPayload"`
@@ -281,54 +286,54 @@ type SiteConfigStruct struct {
 	Passkey                          string `yaml:"passkey"`
 	UseCuhash                        bool   `yaml:"useCuhash"` // hdcity 使用机制。种子下载地址里必须有cuhash参数
 	// ttg 使用机制。种子下载地址末段必须有4位数字校验码或Passkey参数(即使有 Cookie)
-	UseDigitHash                      bool   `yaml:"useDigitHash"`
-	UsePasskey                        bool   `yaml:"usePasskey"` // 部分站点(例如 ptt)必须使用包含 passkey 的链接下载种子
-	TorrentUrlIdRegexp                string `yaml:"torrentUrlIdRegexp"`
-	FlowControlInterval               int64  `yaml:"flowControlInterval"` // 暂定名。两次请求种子列表页间隔时间(秒)
-	NexusphpNoLetDown                 bool   `yaml:"nexusphpNoLetDown"`
-	MaxRedirects                      int64  `yaml:"maxRedirects"`
-	NoCookie                          bool   `yaml:"noCookie"`            // true: 该站点不使用 cookie 鉴权方式
-	AcceptAnyHttpStatus               bool   `yaml:"acceptAnyHttpStatus"` // true: 非200的http状态不认为是错误
-	TorrentUploadSpeedLimitValue      int64
-    BrushTorrentMinSizeLimitValue     int64
-    BrushTorrentMaxSizeLimitValue     int64
-    BrushMaxDiskSizeValue             int64
-	DynamicSeedingSizeValue           int64
-	DynamicSeedingTorrentMinSizeValue int64
-	DynamicSeedingTorrentMaxSizeValue int64
+	UseDigitHash                       bool   `yaml:"useDigitHash"`
+	UsePasskey                         bool   `yaml:"usePasskey"` // 部分站点(例如 ptt)必须使用包含 passkey 的链接下载种子
+	TorrentUrlIdRegexp                 string `yaml:"torrentUrlIdRegexp"`
+	FlowControlInterval                int64  `yaml:"flowControlInterval"` // 暂定名。两次请求种子列表页间隔时间(秒)
+	NexusphpNoLetDown                  bool   `yaml:"nexusphpNoLetDown"`
+	MaxRedirects                       int64  `yaml:"maxRedirects"`
+	NoCookie                           bool   `yaml:"noCookie"`            // true: 该站点不使用 cookie 鉴权方式
+	AcceptAnyHttpStatus                bool   `yaml:"acceptAnyHttpStatus"` // true: 非200的http状态不认为是错误
+	TorrentUploadSpeedLimitValue       int64
+	BrushTorrentMinSizeLimitValue      int64
+	BrushTorrentMaxSizeLimitValue      int64
+	BrushMaxDiskSizeValue              int64
+	DynamicSeedingSizeValue            int64
+	DynamicSeedingTorrentMinSizeValue  int64
+	DynamicSeedingTorrentMaxSizeValue  int64
 	OfficialSeedingSizeValue           int64
 	OfficialSeedingTorrentMinSizeValue int64
 	OfficialSeedingTorrentMaxSizeValue int64
-	AutoComment                       string // 自动更新 ptool.toml 时系统生成的 comment。会被写入 Comment 字段
-	BrushAllowAddTorrentsPercent      int    `yaml:"brushAllowAddTorrentsPercent"` // Site种子数量占比(0~100]: ConfigStruct.BrushMaxTorrents; 0 = no limit
+	AutoComment                        string // 自动更新 ptool.toml 时系统生成的 comment。会被写入 Comment 字段
+	BrushAllowAddTorrentsPercent       int    `yaml:"brushAllowAddTorrentsPercent"` // Site种子数量占比(0~100]: ConfigStruct.BrushMaxTorrents; 0 = no limit
 }
 
 type ConfigStruct struct {
-	Hushshell           bool                       `yaml:"hushshell"`
-	ShellMaxSuggestions int64                      `yaml:"shellMaxSuggestions"` // -1 禁用
-	ShellMaxHistory     int64                      `yaml:"shellMaxHistory"`     // -1 禁用
-	IyuuToken           string                     `yaml:"iyuuToken"`
-	ReseedUsername      string                     `yaml:"reseedUsername"`
-	ReseedPassword      string                     `yaml:"reseedPassword"`
-	IyuuDomain          string                     `yaml:"iyuuDomain"` // iyuu API 域名。默认使用 2025.iyuu.cn
-	SiteProxy           string                     `yaml:"siteProxy"`
-	SiteUserAgent       string                     `yaml:"siteUserAgent"`
-	SiteImpersonate     string                     `yaml:"siteImpersonate"`
-	SiteHttpHeaders     [][]string                 `yaml:"siteHttpHeaders"`
-	SiteJa3             string                     `yaml:"siteJa3"`
-	SiteTimeout         int64                      `yaml:"siteTimeout"`  // 访问网站超时时间(秒)
-	SiteInsecure        bool                       `yaml:"siteInsecure"` // 强制禁用所有站点 TLS 证书校验。
-	SiteH2Fingerprint   string                     `yaml:"siteH2Fingerprint"`
-    BrushEnableStats    bool                       `yaml:"brushEnableStats"`
-    // Online-learning k_site estimator params (global)
-    BrushKSiteBucketHours int64   `yaml:"brushKSiteBucketHours"` // hours per bucket, default 4
-    BrushKSiteEwmaAlpha   float64 `yaml:"brushKSiteEwmaAlpha"`   // (0,1), default 0.3
-    Clients             []*ClientConfigStruct      `yaml:"clients"`
-	Sites               []*SiteConfigStruct        `yaml:"sites"`
-	Groups              []*GroupConfigStruct       `yaml:"groups"`
-	Aliases             []*AliasConfigStruct       `yaml:"aliases"`
-	Cookieclouds        []*CookiecloudConfigStruct `yaml:"cookieclouds"`
-	Comment             string                     `yaml:"comment"`
+	Hushshell           bool       `yaml:"hushshell"`
+	ShellMaxSuggestions int64      `yaml:"shellMaxSuggestions"` // -1 禁用
+	ShellMaxHistory     int64      `yaml:"shellMaxHistory"`     // -1 禁用
+	IyuuToken           string     `yaml:"iyuuToken"`
+	ReseedUsername      string     `yaml:"reseedUsername"`
+	ReseedPassword      string     `yaml:"reseedPassword"`
+	IyuuDomain          string     `yaml:"iyuuDomain"` // iyuu API 域名。默认使用 2025.iyuu.cn
+	SiteProxy           string     `yaml:"siteProxy"`
+	SiteUserAgent       string     `yaml:"siteUserAgent"`
+	SiteImpersonate     string     `yaml:"siteImpersonate"`
+	SiteHttpHeaders     [][]string `yaml:"siteHttpHeaders"`
+	SiteJa3             string     `yaml:"siteJa3"`
+	SiteTimeout         int64      `yaml:"siteTimeout"`  // 访问网站超时时间(秒)
+	SiteInsecure        bool       `yaml:"siteInsecure"` // 强制禁用所有站点 TLS 证书校验。
+	SiteH2Fingerprint   string     `yaml:"siteH2Fingerprint"`
+	BrushEnableStats    bool       `yaml:"brushEnableStats"`
+	// Online-learning k_site estimator params (global)
+	BrushKSiteBucketHours int64                      `yaml:"brushKSiteBucketHours"` // hours per bucket, default 4
+	BrushKSiteEwmaAlpha   float64                    `yaml:"brushKSiteEwmaAlpha"`   // (0,1), default 0.3
+	Clients               []*ClientConfigStruct      `yaml:"clients"`
+	Sites                 []*SiteConfigStruct        `yaml:"sites"`
+	Groups                []*GroupConfigStruct       `yaml:"groups"`
+	Aliases               []*AliasConfigStruct       `yaml:"aliases"`
+	Cookieclouds          []*CookiecloudConfigStruct `yaml:"cookieclouds"`
+	Comment               string                     `yaml:"comment"`
 	// 公网 BT 种子的分享率(Up/Dl)限制(到达后停止做种)。"add" 等命令添加公网种子到BT客户端时会自动应用此限制。
 	// 0 : unlimited。仅 qBittorrent 支持此选项。
 	PublicTorrentRatioLimit float64 `yaml:"publicTorrentRatioLimit"`
@@ -766,6 +771,11 @@ func (siteConfig *SiteConfigStruct) Register() {
 	sitesConfigMap[siteConfig.GetName()] = siteConfig
 }
 
+// UsesAssessment retains the original opt-in flag as a compatibility alias.
+func (siteConfig *SiteConfigStruct) UsesAssessment() bool {
+	return siteConfig != nil && (siteConfig.AssessmentEnabled || siteConfig.AssessmentOnly)
+}
+
 func (siteConfig *SiteConfigStruct) GetName() string {
 	id := siteConfig.Name
 	if id == "" {
@@ -887,11 +897,35 @@ func GetProxy(proxies ...string) string {
 	return ""
 }
 
-// Lock the file with provided name in config dir.
+// ErrLockBusy indicates another process currently holds the requested lock.
+var ErrLockBusy = errors.New("lock is busy")
+
+// Lock the file with provided name in config dir without waiting.
 func LockConfigDirFile(name string) (*flock.Flock, error) {
 	lock := flock.New(filepath.Join(ConfigDir, name))
-	if ok, err := lock.TryLock(); err != nil || !ok {
+	ok, err := lock.TryLock()
+	if err != nil {
 		return nil, fmt.Errorf("unable to acquire lock <config_dir>/%q: %w", name, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("unable to acquire lock <config_dir>/%q: %w", name, ErrLockBusy)
+	}
+	return lock, nil
+}
+
+// LockConfigDirFileContext waits for a busy lock until ctx ends. Filesystem and
+// other locking errors return immediately instead of being retried.
+func LockConfigDirFileContext(ctx context.Context, name string, retryDelay time.Duration) (*flock.Flock, error) {
+	if retryDelay <= 0 {
+		return nil, fmt.Errorf("lock retry delay must be positive")
+	}
+	lock := flock.New(filepath.Join(ConfigDir, name))
+	ok, err := lock.TryLockContext(ctx, retryDelay)
+	if err != nil {
+		return nil, fmt.Errorf("unable to acquire lock <config_dir>/%q: %w", name, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("unable to acquire lock <config_dir>/%q: %w", name, ErrLockBusy)
 	}
 	return lock, nil
 }

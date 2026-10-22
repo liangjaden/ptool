@@ -328,6 +328,7 @@ func (qbtorrent *apiTorrentInfo) ToTorrent() *client.Torrent {
 		LowLevelState:      qbtorrent.State,
 		Atime:              qbtorrent.Added_on,
 		Ctime:              qbtorrent.Completion_on,
+		SeedingTime:        qbtorrent.Seeding_time,
 		ActivityTime:       qbtorrent.Last_activity,
 		Downloaded:         qbtorrent.Downloaded,
 		DownloadSpeed:      qbtorrent.Dlspeed,

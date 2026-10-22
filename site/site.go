@@ -47,9 +47,9 @@ type Torrent struct {
 	Paid               bool     // "付费"种子: (第一次)下载或汇报种子时扣除魔力/积分
 	Bought             bool     // 适用于付费种子：已购买
 	Neutral            bool     // 中性种子：不计算上传、下载、做种魔力
-    Tags               []string // labels, e.g. category and other meta infos.
-    // 非站点字段：用于官方保种在添加时记录当时做种人数（便于后续按“原始做种人数”优先级删除）
-    SeedersAtAdd       int64
+	Tags               []string // labels, e.g. category and other meta infos.
+	// 非站点字段：用于官方保种在添加时记录当时做种人数（便于后续按“原始做种人数”优先级删除）
+	SeedersAtAdd int64
 }
 
 type Status struct {
@@ -442,6 +442,15 @@ func CreateSiteHttpClient(siteConfig *config.SiteConfigStruct, globalConfig *con
 	specs := fmt.Sprint(ja3, sep, h2fingerprint, sep, proxy, sep, insecure, sep, timeout)
 	log.Tracef("Create site %s http client with specs %s", siteConfig.GetName(), specs)
 	hash := crypto.Md5String(specs)
+	if siteConfig.UsesAssessment() {
+		// Assessment retries may clear idle connections. Keep that connection pool
+		// separate from ordinary sites and from other assessment identities.
+		authority := siteConfig.Url
+		if siteURL, err := url.Parse(siteConfig.Url); err == nil {
+			authority = strings.ToLower(siteURL.Host)
+		}
+		hash = crypto.Md5String(fmt.Sprintf("%s\nassessment\n%q\n%q", specs, siteConfig.GetName(), authority))
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if siteSessions[hash] != nil {
@@ -476,6 +485,11 @@ func CreateSiteHttpClient(siteConfig *config.SiteConfigStruct, globalConfig *con
 		maxRedirects = siteConfig.MaxRedirects
 	}
 	session.MaxRedirects = uint(maxRedirects)
+	if siteConfig.UsesAssessment() && proxy == "" {
+		if err := initAssessmentTransport(session); err != nil {
+			return nil, nil, fmt.Errorf("failed to initialize assessment transport: %w", err)
+		}
+	}
 	siteSessions[hash] = session
 	return session, httpHeaders, nil
 }

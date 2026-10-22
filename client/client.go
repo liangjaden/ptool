@@ -55,6 +55,7 @@ type Torrent struct {
 	LowLevelState      string // original state value returned by bt client
 	Atime              int64  // timestamp torrent added
 	Ctime              int64  // timestamp torrent completed. <=0 if not completed.
+	SeedingTime        int64  // accumulated client seeding time in seconds; not a site's H&R verdict
 	ActivityTime       int64  // timestamp of torrent latest activity (a chunk being downloaded / uploaded)
 	Category           string
 	SavePath           string
@@ -104,19 +105,20 @@ type TorrentTracker struct {
 type TorrentTrackers []TorrentTracker
 
 type TorrentOption struct {
-	Name               string // if not empty, set name of torrent in client to this value
-	Category           string
-	SavePath           string
-	Tags               []string
-	RemoveTags         []string // used only in ModifyTorrent
-	DownloadSpeedLimit int64
-	UploadSpeedLimit   int64
-	RatioLimit         float64 // If > 0, will stop seeding after ratio (up/dl) exceeds this value
-	SeedingTimeLimit   int64   // If > 0, will stop seeding after be seeded for this time (seconds)
-	SkipChecking       bool
-	Pause              bool
-	Resume             bool // use only in ModifyTorrent, to start a paused torrent
-	SequentialDownload bool // qb only
+	Name                 string // if not empty, set name of torrent in client to this value
+	Category             string
+	SavePath             string
+	Tags                 []string
+	RemoveTags           []string // used only in ModifyTorrent
+	DownloadSpeedLimit   int64
+	UploadSpeedLimit     int64
+	RatioLimit           float64 // If > 0, will stop seeding after ratio (up/dl) exceeds this value
+	SeedingTimeLimit     int64   // If > 0, will stop seeding after be seeded for this time (seconds)
+	DisableSeedingLimits bool    // qBittorrent: disable ratio, seed-time and inactive-seed-time stops
+	SkipChecking         bool
+	Pause                bool
+	Resume               bool // use only in ModifyTorrent, to start a paused torrent
+	SequentialDownload   bool // qb only
 }
 
 type TorrentCategory struct {

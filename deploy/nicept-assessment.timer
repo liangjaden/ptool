@@ -1,0 +1,11 @@
+[Unit]
+Description=Run NicePT newcomer assessment 30 minutes after each cycle
+
+[Timer]
+OnActiveSec=30min
+OnUnitInactiveSec=30min
+AccuracySec=1min
+Unit=nicept-assessment.service
+
+[Install]
+WantedBy=timers.target

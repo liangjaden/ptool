@@ -1,0 +1,340 @@
+package assessment
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/sagan/ptool/client"
+	"github.com/sagan/ptool/site"
+)
+
+const GiB int64 = 1 << 30
+
+// Options bound total retained contents. Site-specific defaults and safety
+// limits come from the adapter, rather than from a particular site's rules.
+type Options struct {
+	Policy         site.AssessmentPolicy
+	FreePoolSize   int64
+	MaxDiskSize    int64
+	TorrentMaxSize int64
+	MaxTorrents    int
+	MaxDownloading int
+	MaxOpenHR      int
+	MinRatio       float64
+	DeadlineMargin int64
+}
+
+func optionsFromPolicy(policy site.AssessmentPolicy) Options {
+	return Options{Policy: policy, FreePoolSize: policy.FreePoolSize, MaxDiskSize: policy.MaxDiskSize,
+		TorrentMaxSize: policy.MaxTorrentSize, MaxTorrents: policy.MaxTorrents,
+		MaxDownloading: policy.MaxDownloading, MaxOpenHR: policy.MaxOpenHR, MinRatio: policy.MinRatio}
+}
+
+func (o Options) Validate() error {
+	if err := o.Policy.Validate(); err != nil {
+		return err
+	}
+	if o.FreePoolSize < 0 || (o.FreePoolSize > 0 && o.FreePoolSize < o.Policy.MinTorrentSize) ||
+		o.MaxDiskSize < o.Policy.MinTorrentSize || o.MaxDiskSize < o.FreePoolSize ||
+		o.TorrentMaxSize < o.Policy.MinTorrentSize || o.MaxTorrents < 1 || o.MaxDownloading < 1 ||
+		o.MaxDownloading > o.Policy.MaxDownloading || o.MaxOpenHR < 0 ||
+		(o.Policy.RequiresHnR && (o.MaxOpenHR < 1 || o.MaxOpenHR > o.Policy.MaxOpenHR)) ||
+		o.MinRatio < o.Policy.MinRatio || math.IsNaN(o.MinRatio) || math.IsInf(o.MinRatio, 0) || o.DeadlineMargin < 0 {
+		return fmt.Errorf("invalid assessment limits for site policy")
+	}
+	return nil
+}
+
+type Pool struct {
+	Size              int64
+	FreeSize          int64
+	ChargedCommitted  int64
+	ChargedRemaining  int64
+	AssessmentEnd     int64 // cumulative counted-download commitment, including its observed baseline
+	AccountEnd        int64 // cumulative account-download commitment, including its observed baseline
+	UnanchoredCharged int64 // legacy commitments without a verified accounting baseline
+	Count             int
+	Downloading       int
+	LocalOpenHR       int
+	IDs               map[string]bool
+}
+
+func belongsToPool(t *client.Torrent, siteName string) bool {
+	return poolOwnsTorrent(t, siteName, nil)
+}
+
+func poolOwnsTorrent(t *client.Torrent, siteName string, matcher func(string, string) bool) bool {
+	if t == nil {
+		return false
+	}
+	if t.Category == client.AssessmentCategoryPrefix+siteName {
+		return true
+	}
+	// New ordinary tasks after graduation must not be adopted by subsequent
+	// assessment maintenance. Explicit assessment provenance remains absolute.
+	if slices.Contains(t.Tags, client.AssessmentGraduatedBrushTag) && !slices.Contains(t.Tags, client.AssessmentTag) {
+		return false
+	}
+	if strings.HasPrefix(t.Category, client.AssessmentCategoryPrefix) {
+		return false
+	}
+	if source := t.GetSiteFromTag(); source != "" {
+		return source == siteName
+	}
+	return matcher != nil && matcher(t.TrackerDomain, t.TrackerBaseDomain)
+}
+
+func InspectPool(torrents []*client.Torrent, siteName string, startsAt int64, policy site.AssessmentPolicy, matcher func(string, string) bool) Pool {
+	p := Pool{IDs: map[string]bool{}}
+	for _, t := range torrents {
+		if !poolOwnsTorrent(t, siteName, matcher) {
+			continue
+		}
+		p.Count++
+		p.Size += max(int64(0), t.Size)
+		remaining := max(int64(0), t.Size-t.SizeCompleted)
+		if !t.IsComplete() {
+			p.Downloading++ // includes paused/error/checking jobs: their obligation remains
+		}
+		// Client time is only an extra admission guard. It never authorizes deletion
+		// or overrides the site's count of outstanding H&R obligations.
+		if policy.RequiresHnR && (!t.IsComplete() || (t.SeedingTime < policy.LocalHRSeedSeconds &&
+			(t.Downloaded <= 0 || float64(t.Uploaded)/float64(t.Downloaded) <= policy.LocalHRRatio))) {
+			p.LocalOpenHR++
+		}
+		if id := t.Meta["id"]; id > 0 {
+			p.IDs[fmt.Sprint(id)] = true
+		}
+		if t.Meta["astart"] == startsAt && t.Meta["acharged"] == 1 {
+			p.ChargedCommitted += max(int64(0), t.Size)
+			p.ChargedRemaining += remaining
+			p.AssessmentEnd = max(p.AssessmentEnd, t.Meta["aend"])
+			p.AccountEnd = max(p.AccountEnd, t.Meta["dend"])
+			if t.Meta["aend"] <= 0 || t.Meta["dend"] <= 0 {
+				p.UnanchoredCharged += max(int64(0), t.Size)
+			}
+		} else {
+			p.FreeSize += max(int64(0), t.Size)
+			if t.Meta["astart"] != startsAt {
+				// Existing/manual tasks may have an unknown promotion: reserve their
+				// remaining download as fully counted for account-ratio safety.
+				p.ChargedRemaining += remaining
+			}
+		}
+	}
+	return p
+}
+
+type Snapshot struct {
+	Now            int64
+	SiteName       string
+	Assessment     *site.Assessment
+	Account        *site.Status
+	HnR            *site.AssessmentHnR
+	Client         *client.Status
+	Torrents       []*client.Torrent
+	MatchesTracker func(string, string) bool `json:"-"`
+	Timezone       string
+}
+
+type Plan struct {
+	Reason          string
+	Pool            Pool
+	Candidates      []*site.Torrent
+	AvailableSpace  int64
+	ChargedBudget   int64
+	PendingCharged  int64
+	RemainingTarget int64
+	OpenHR          int
+}
+
+// BuildPlan never mutates site/client data or frees space. The executor must
+// verify exact .torrent sizes and real free space again before every addition.
+func BuildPlan(s Snapshot, candidates []*site.Torrent, o Options, minDiskSpace int64) (*Plan, error) {
+	if err := o.Validate(); err != nil {
+		return nil, err
+	}
+	if !s.Assessment.Valid() || s.Account == nil || s.Client == nil ||
+		s.Account.UserUploaded < 0 || s.Account.UserDownloaded < 0 {
+		return nil, fmt.Errorf("assessment, account and client snapshots must all be valid")
+	}
+	if o.Policy.RequiresHnR && (s.HnR == nil || s.HnR.Limit <= 2 || s.HnR.Inspecting < 0 || s.HnR.Unreached < 0) {
+		return nil, fmt.Errorf("site H&R snapshot must be valid")
+	}
+	downloadRequired, downloaded, hasDownload, err := downloadRequirement(s.Assessment)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range s.Torrents {
+		if poolOwnsTorrent(t, s.SiteName, s.MatchesTracker) && (t.Size <= 0 || t.SizeTotal <= 0 || t.Size > t.SizeTotal ||
+			t.SizeCompleted < 0 || t.SizeCompleted > t.Size) {
+			// qBittorrent can expose a task before its contents are available. Do
+			// not mistake missing size/progress for released space or concurrency.
+			return &Plan{Reason: "retained torrent size/progress is unavailable or invalid"}, nil
+		}
+	}
+	p := &Plan{Pool: InspectPool(s.Torrents, s.SiteName, s.Assessment.StartsAt, o.Policy, s.MatchesTracker)}
+	p.AvailableSpace = client.DownloadSpaceAvailable(s.Client, minDiskSpace)
+	p.PendingCharged = max(p.Pool.ChargedRemaining,
+		p.Pool.UnanchoredCharged+max(int64(0), p.Pool.AccountEnd-s.Account.UserDownloaded))
+	p.ChargedBudget = max(int64(0), int64(float64(s.Account.UserUploaded)/o.MinRatio)-
+		s.Account.UserDownloaded-p.PendingCharged)
+	if hasDownload {
+		p.RemainingTarget = max(int64(0), downloadRequired-max(downloaded+p.Pool.UnanchoredCharged, p.Pool.AssessmentEnd))
+	}
+	// Sum the site's outstanding obligations and local jobs that may not yet have
+	// crossed the 80% H&R trigger. Some overlap deliberately leaves extra margin.
+	hrCapacity := o.MaxDownloading
+	if o.Policy.RequiresHnR {
+		localNotTriggered := p.Pool.Downloading
+		p.OpenHR = max(min(p.Pool.LocalOpenHR, o.MaxOpenHR),
+			min(s.HnR.Inspecting, o.MaxOpenHR)+min(s.HnR.Unreached, o.MaxOpenHR)+min(localNotTriggered, o.MaxOpenHR))
+		hrCapacity = min(o.MaxOpenHR, s.HnR.Limit-2) - p.OpenHR
+	}
+	seedHours, _, _ := s.Assessment.Requirement(site.AssessmentRequirementSeedHours)
+	neededSeconds := math.Ceil(seedHours*3600) + float64(o.Policy.DeadlineBufferSeconds)
+	margin := o.DeadlineMargin
+	if neededSeconds > float64(s.Assessment.EndsAt-s.Now) {
+		margin = max(margin, s.Assessment.EndsAt-s.Now)
+	} else {
+		margin = max(margin, int64(neededSeconds))
+	}
+	switch {
+	case s.Assessment.Complete():
+		p.Reason = "assessment targets met; retain all torrents until explicitly released"
+	case s.Now < s.Assessment.StartsAt:
+		p.Reason = "assessment has not started"
+	case s.Now >= s.Assessment.EndsAt:
+		p.Reason = "assessment deadline reached; retain existing obligations"
+	case s.Assessment.EndsAt-s.Now <= margin:
+		p.Reason = "too close to deadline to expand the seeding pool safely"
+	case s.Client.NoAdd:
+		p.Reason = "client has NoAdd set"
+	case s.Client.FreeSpaceOnDisk < 0:
+		p.Reason = "client free disk space is unknown"
+	case o.Policy.RequiresHnR && s.HnR.Unreached > 0:
+		p.Reason = "site reports unmet H&R; resolve existing obligations before adding"
+	case p.Pool.Count >= o.MaxTorrents:
+		p.Reason = "retained torrent-count limit reached"
+	case p.Pool.Downloading >= o.MaxDownloading:
+		p.Reason = "download concurrency limit reached"
+	case o.Policy.RequiresHnR && hrCapacity <= 0:
+		p.Reason = "H&R admission limit reached"
+	case p.Pool.Size >= o.MaxDiskSize:
+		p.Reason = "retained disk quota reached"
+	}
+	for _, requirement := range s.Assessment.Requirements {
+		switch requirement.Key {
+		case site.AssessmentRequirementUpload, site.AssessmentRequirementDownload,
+			site.AssessmentRequirementSeedHours, site.AssessmentRequirementBonus:
+		default:
+			if requirement.Current < requirement.Required && p.Reason == "" {
+				p.Reason = "unsupported unmet assessment requirement; adapter action is required"
+			}
+		}
+	}
+	if p.Reason != "" {
+		return p, nil
+	}
+	eligible := make([]*site.Torrent, 0, len(candidates))
+	for _, t := range candidates {
+		if t == nil || t.Paid || t.Neutral || (t.HasHnR && !o.Policy.RequiresHnR) || t.UploadMultiplier <= 0 ||
+			math.IsNaN(t.UploadMultiplier) || math.IsInf(t.UploadMultiplier, 0) || t.Seeders <= 0 ||
+			t.Size < o.Policy.MinTorrentSize || t.Size > o.TorrentMaxSize || t.IsActive || t.IsCurrentActive ||
+			(t.DownloadMultiplier != 0 && t.DownloadMultiplier != 1) || t.Id == "" ||
+			p.Pool.IDs[strings.TrimPrefix(t.Id, s.SiteName+".")] ||
+			(t.DiscountEndTime > 0 && t.DiscountEndTime-s.Now < o.Policy.MinPromotionSeconds) {
+			continue
+		}
+		if t.DownloadMultiplier == 0 &&
+			(p.Pool.FreeSize+t.Size > o.FreePoolSize ||
+				!needsSeedingPool(s.Assessment)) {
+			continue
+		}
+		if t.DownloadMultiplier == 1 && (p.RemainingTarget <= 0 || t.Size > p.ChargedBudget) {
+			continue
+		}
+		if p.Pool.Size+t.Size <= o.MaxDiskSize {
+			eligible = append(eligible, t)
+		}
+	}
+	sort.SliceStable(eligible, func(i, j int) bool {
+		a, b := eligible[i], eligible[j]
+		// Once upload credit permits, counted downloads take priority. The rest
+		// favors demand for upload, with smaller contents as a stable tie-breaker.
+		if a.DownloadMultiplier != b.DownloadMultiplier {
+			return a.DownloadMultiplier > b.DownloadMultiplier
+		}
+		da := float64(a.Leechers) / math.Sqrt(float64(a.Seeders)+1)
+		db := float64(b.Leechers) / math.Sqrt(float64(b.Seeders)+1)
+		if da != db {
+			return da > db
+		}
+		return a.Size < b.Size
+	})
+	space, poolSize, freeSize, charged := p.AvailableSpace, p.Pool.Size, p.Pool.FreeSize, p.ChargedBudget
+	remainingTarget := p.RemainingTarget
+	ids := make(map[string]bool)
+	for _, t := range eligible {
+		id := strings.TrimPrefix(t.Id, s.SiteName+".")
+		if ids[id] || len(p.Candidates) >= o.MaxDownloading-p.Pool.Downloading ||
+			len(p.Candidates) >= o.MaxTorrents-p.Pool.Count ||
+			len(p.Candidates) >= hrCapacity ||
+			poolSize+t.Size > o.MaxDiskSize {
+			continue
+		}
+		if t.DownloadMultiplier == 0 && freeSize+t.Size > o.FreePoolSize {
+			continue
+		}
+		if t.DownloadMultiplier == 1 && (t.Size > charged || remainingTarget <= 0) {
+			continue
+		}
+		// Include one candidate that needs pressure reclamation. The executor
+		// may add it only after safe deletes and a successful real-space refresh.
+		if t.Size > space && len(p.Candidates) > 0 {
+			continue
+		}
+		p.Candidates = append(p.Candidates, t)
+		ids[id] = true
+		poolSize += t.Size
+		space = max(int64(0), space-t.Size)
+		if t.DownloadMultiplier == 0 {
+			freeSize += t.Size
+		} else {
+			charged -= t.Size
+			remainingTarget -= t.Size
+		}
+	}
+	if len(p.Candidates) == 0 {
+		p.Reason = "no eligible candidates within free-pool, ratio, H&R and retained-space limits"
+	}
+	return p, nil
+}
+
+// Only an explicit counted-download target authorizes ordinary downloads.
+func downloadRequirement(a *site.Assessment) (required, current int64, present bool, err error) {
+	if a.Requirements == nil {
+		return a.DownloadedRequired, a.Downloaded, true, nil
+	}
+	target, progress, ok := a.Requirement(site.AssessmentRequirementDownload)
+	if !ok {
+		return 0, 0, false, nil
+	}
+	if target >= math.Exp2(63) || progress >= math.Exp2(63) || math.Trunc(target) != target || math.Trunc(progress) != progress {
+		return 0, 0, false, fmt.Errorf("invalid assessment traffic target")
+	}
+	return int64(target), int64(progress), true, nil
+}
+
+func needsSeedingPool(a *site.Assessment) bool {
+	for _, key := range []string{site.AssessmentRequirementUpload, site.AssessmentRequirementBonus, site.AssessmentRequirementSeedHours} {
+		required, current, present := a.Requirement(key)
+		if present && current < required {
+			return true
+		}
+	}
+	return false
+}

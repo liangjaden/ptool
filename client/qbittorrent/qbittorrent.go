@@ -59,6 +59,10 @@ func (qbclient *Client) SetAllTorrentsShareLimits(ratioLimit float64, seedingTim
 }
 
 func (qbclient *Client) SetTorrentsShareLimits(infoHashes []string, ratioLimit float64, seedingTimeLimit int64) error {
+	return qbclient.setTorrentsShareLimits(infoHashes, ratioLimit, seedingTimeLimit, -2)
+}
+
+func (qbclient *Client) setTorrentsShareLimits(infoHashes []string, ratioLimit float64, seedingTimeLimit int64, inactiveLimit int64) error {
 	if len(infoHashes) == 0 {
 		return nil
 	}
@@ -78,7 +82,7 @@ func (qbclient *Client) SetTorrentsShareLimits(infoHashes []string, ratioLimit f
 	data.Add("seedingTimeLimit", fmt.Sprint(seedingTimeLimitValue))
 	// The maximum amount of time (minutes) the torrent is allowed to seed while being inactive.
 	// -2 means the global limit should be used, -1 means no limit.
-	data.Add("inactiveSeedingTimeLimit", fmt.Sprint(-2))
+	data.Add("inactiveSeedingTimeLimit", fmt.Sprint(inactiveLimit))
 	return qbclient.apiPost("api/v2/torrents/setShareLimits", data)
 }
 
@@ -206,10 +210,14 @@ func (qbclient *Client) AddTorrent(torrentContent []byte, option *client.Torrent
 		if option.SequentialDownload {
 			mp.WriteField("sequentialDownload", "true")
 		}
-		if option.RatioLimit != 0 {
+		if option.DisableSeedingLimits {
+			mp.WriteField("ratioLimit", "-1")
+			mp.WriteField("seedingTimeLimit", "-1")
+			mp.WriteField("inactiveSeedingTimeLimit", "-1")
+		} else if option.RatioLimit != 0 {
 			mp.WriteField("ratioLimit", fmt.Sprint(option.RatioLimit))
 		}
-		if option.SeedingTimeLimit != 0 {
+		if !option.DisableSeedingLimits && option.SeedingTimeLimit != 0 {
 			value := option.SeedingTimeLimit
 			if value > 0 {
 				value = value/60 + 1
@@ -602,7 +610,11 @@ func (qbclient *Client) ModifyTorrent(infoHash string,
 		}
 	}
 
-	if option.RatioLimit != 0 || option.SeedingTimeLimit != 0 {
+	if option.DisableSeedingLimits {
+		if err := qbclient.setTorrentsShareLimits([]string{infoHash}, -1, -1, -1); err != nil {
+			return err
+		}
+	} else if option.RatioLimit != 0 || option.SeedingTimeLimit != 0 {
 		err := qbclient.SetTorrentsShareLimits([]string{infoHash}, option.RatioLimit, option.SeedingTimeLimit)
 		if err != nil {
 			return err
@@ -660,7 +672,7 @@ func (qbclient *Client) buildDerivative() {
 	for hash, torrent := range qbclient.data.Torrents {
 		torrent.Hash = hash
 		qbclient.data.Torrents[hash] = torrent
-		usize := torrent.Size - torrent.Completed
+		usize := max(int64(0), torrent.Size-torrent.Completed)
 		unfinishedSize += usize
 		if torrent.State != "pausedDL" {
 			unfinishedDownloadingSize += usize
