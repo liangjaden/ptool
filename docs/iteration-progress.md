@@ -158,8 +158,14 @@ IYUU、青蛙、考核和普通刷流使用 b1a8edfef0ae，Piggo 受限入口为
 
 - 站点 HTTP 客户端现在统一使用有界 transport。直连、HTTP/HTTPS CONNECT 和 SOCKS5/SOCKS5H 都把连接、代理握手、目标 TLS 握手绑定到同一请求上下文，移除了代理路径中 AzureTLS 旧的二次直连 pin 探测；目标 TLS 仍执行 CA、主机名和浏览器 ClientHello 校验。
 - 新增代理成功和代理停滞超时回归；`go test ./... -count=1 -timeout=180s`、`go vet ./...`、`go test -race ./client/transmission ./site` 及部署保护测试全部通过。
-- Transmission RPC 的 `sizeWhenDone` 是 bit 类型，适配器现在转换为公共接口所需的 byte 类型，并有回归覆盖未完成总量和下载中未完成量。该修复随共享程序以 SHA-256 `d74e8ba872075ce8c560c47a58fd29f7c35187e449f3fc993e088be7a7afbefd` 通过 `deploy/install-ptool.py` 原子发布；SELinux 保持 Enforcing，入口保持 `bin_t`，发布前版本备份为 `/home/workplace/ptool.before-ke7wrnbi`。没有重启正在运行的守护进程，下一次新进程启动时使用新入口。
+- Transmission RPC 的 `sizeWhenDone` 是 bit 类型，适配器现在转换为公共接口所需的 byte 类型，并有回归覆盖未完成总量和下载中未完成量。该修复随共享程序以 SHA-256 `12e5e4792ee39414170e97e2cb9ed3a30b3d045755db2ce022dd76a37960f912` 通过 `deploy/install-ptool.py` 原子发布；SELinux 保持 Enforcing，入口保持 `bin_t`，发布前版本备份为 `/home/workplace/ptool.before-2ke_6tip`。没有重启正在运行的守护进程，下一次新进程启动时使用新入口。
 - 生产只读核对显示 IYUU、回收和总调度 timer 均 active，`schedule.json` 仍是 `apply_review_pending=true`，所以未手工重跑写入。全局容量影子最新快照为 17111 个任务、约 2.01 TiB 空闲、约 76.1 GiB 未完成，`capacity_available`、`release_allowed=false`、回收候选 0，没有新增、暂停、解绑或删除。
 - Transmission 生产配置仍指向 `http://localhost:9091`，现场没有监听进程；`ptool status tr` 真实返回连接拒绝。因此 Transmission 字段、性能基线和代理业务流量仍未声称完成，恢复该服务后再做只读核对即可。
 
 当前待办只剩现场依赖和持续观察。需要在 Transmission 服务恢复后补做一次状态与性能基线，等待 IYUU 待验项由自然复核清零后才允许缓存续跑，继续保持全局容量层只读、按需小批量释放和共享物理引用复核边界。任何资源充足期间的批量删种、未知写入重放或人工并发重跑都不在计划内。
+
+### 2026-12-26 20:30 IYUU 绑定库存批量写入修复
+
+自然周期实际复核时发现，绑定库存写回一次提交过多行会超过生产 SQLite 的 host parameter 限制，导致复核服务退出并让 `apply_review_pending` 保持为真。问题发生在本地生命周期账本写入，不代表 qB 已添加、删除或恢复了任务。`cmd/iyuu` 现将每批绑定从 25 降为 8，给低变量上限的 SQLite 构建留出列数余量；已有绑定不会被清理或重放。定向、竞态、全量测试、vet 和部署保护测试均通过，共享入口已以 SHA-256 `12e5e4792ee39414170e97e2cb9ed3a30b3d045755db2ce022dd76a37960f912` 原子更新。
+
+下一轮自然周期需确认库存账本可以完整写入并重新完成 pending 复核。在此之前仍保持 `apply_review_pending` 门禁，禁止手工并发重跑或把未知写入当成失败后自动补发。

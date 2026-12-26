@@ -20,10 +20,11 @@ const (
 	BindingDetached  = "detached"
 	BindingPreserved = "file-preserved"
 	BindingReclaimed = "reclaimed"
-	// SQLite on production uses a conservative host parameter limit. A binding
+	// SQLite on production is built with a low host parameter limit. A binding
 	// row has many columns, so keep inventory writes well below that limit and
-	// let GORM commit each bounded batch inside its transaction.
-	bindingInsertBatchSize = 25
+	// let GORM commit each bounded batch inside its transaction. Eight rows
+	// leave headroom for future columns below the 250-variable builds in use.
+	bindingInsertBatchSize = 8
 )
 
 // Binding is the local lifecycle record for one IYUU site binding. The IYUU
