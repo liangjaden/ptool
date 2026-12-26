@@ -37,6 +37,10 @@ class InstallTests(unittest.TestCase):
         self.calls.append(args)
         if args[0] == 'getenforce':
             return 'Enforcing'
+        if args[0] == 'file':
+            machine = os.uname().machine.lower()
+            architecture = 'aarch64' if machine in ('arm64', 'aarch64') else 'x86-64'
+            return 'ELF 64-bit LSB executable, {}'.format(architecture)
         if args[:2] == ('matchpathcon', '-n'):
             return self.context
         if args[0] == 'chcon':
@@ -84,6 +88,19 @@ class InstallTests(unittest.TestCase):
         self.source.write_bytes(b'corrupt artifact')
         with self.assertRaisesRegex(RuntimeError, 'Artifact SHA mismatch'):
             self.run_install()
+        self.assertEqual(installer.digest(self.target), self.old_sha)
+
+    def test_foreign_executable_format_refuses_publish(self):
+        command = self.command
+
+        def foreign_artifact(*args):
+            if args[0] == 'file' and args[-1] == str(self.source):
+                return 'Mach-O 64-bit arm64 executable'
+            return command(*args)
+
+        with patch.object(installer, 'command', side_effect=foreign_artifact):
+            with self.assertRaisesRegex(RuntimeError, 'not a Linux ELF'):
+                self.run_install()
         self.assertEqual(installer.digest(self.target), self.old_sha)
 
     def test_failed_label_does_not_publish(self):

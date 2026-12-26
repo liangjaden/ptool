@@ -53,6 +53,24 @@ def sync_file(path):
         os.fsync(stream.fileno())
 
 
+def executable_signature(path):
+    """Return a Linux executable signature and reject foreign binaries."""
+    signature = command('file', '-Lb', str(path))
+    require(signature.startswith('ELF '),
+            'Executable is not a Linux ELF binary: {}'.format(signature))
+    machine = os.uname().machine.lower()
+    aliases = {
+        'x86_64': ('x86-64', 'x86_64'),
+        'amd64': ('x86-64', 'x86_64'),
+        'aarch64': ('aarch64', 'ARM aarch64'),
+        'arm64': ('aarch64', 'ARM aarch64'),
+        'armv7l': ('ARM', 'arm'),
+    }.get(machine, (machine,))
+    require(any(alias.lower() in signature.lower() for alias in aliases),
+            'Executable architecture does not match host {}: {}'.format(machine, signature))
+    return signature
+
+
 def temporary(target, suffix):
     fd, name = tempfile.mkstemp(prefix=target.name + suffix, dir=str(target.parent))
     os.close(fd)
@@ -78,6 +96,8 @@ def install(source, current_sha, artifact_sha, apply=False, target=TARGET, lock=
         before = identity(target)
         require(digest(target) == current_sha, 'Production SHA changed; review before retrying')
         require(digest(source) == artifact_sha, 'Artifact SHA mismatch')
+        target_signature = executable_signature(target)
+        artifact_signature = executable_signature(source)
         require(identity(target) == before, 'Production file changed during verification')
         expected = command('matchpathcon', '-n', str(target))
         # Use the target's persistent mapping. Never create/change that mapping
@@ -87,6 +107,8 @@ def install(source, current_sha, artifact_sha, apply=False, target=TARGET, lock=
         command('matchpathcon', '-V', str(target))
         report = {'target': str(target), 'previous_sha256': current_sha,
                   'artifact_sha256': artifact_sha, 'expected_context': expected,
+                  'target_signature': target_signature,
+                  'artifact_signature': artifact_signature,
                   'selinux': 'Enforcing', 'published': False, 'backup': None}
         if not apply:
             return report

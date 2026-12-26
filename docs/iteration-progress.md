@@ -190,3 +190,11 @@ Transmission 当前没有部署，`localhost:9091` 的拒绝连接是未接入�
 回收器补上物理删除前的精确站点绑定校验。现在客户端实时任务上的全部 `site:` 标签必须与本地 active/drain 绑定账本完全相等，账本缺行、客户端多出标签或标签已变化都会直接 hold，不会标记物理文件为可删。共享内容、硬义务、站点最低保留和状态复核仍保持原门禁。定向回收测试和全量 Go 测试、vet 通过。共享入口已使用 guarded installer 原子发布为 SHA-256 `23e84b242f736d71dca089585da3dffe8059e1fbe3b301bcad75ea9865359485`，备份 `/home/workplace/ptool.before-sup2hhzg`；IYUU 周期和保护复核入口也同步更新为该 SHA，备份分别为 `ptool-iyuu-d6697d1f1759.before-8j5eqngc` 与 `ptool-iyuu-89913ccfbc5cc91cce23877ec5969b7593f9acfe8f1eedc19193c2511329b388.before-t1hfg9q7`。SELinux 仍为 Enforcing/bin_t，运行中的 `ptool-daemon.service` 未重启，后续新进程使用新入口。
 
 00:40 自然周期按每轮一条限制重检了另一条约 8.26 GB 的历史 mismatch，结果仍为 `Pending held: confirmed mismatch`。该任务及其余待验项保持暂停和零下载，`apply_review_pending=true` 未清除。保护复核继续逐周期推进，资源充足期间回收审计仍为 `no_pressure`，任务总数保持 17111。
+
+### 2026-12-27 02:00 执行格式故障修复
+
+02:00 保护复核服务出现 `203/EXEC`。复核入口被误发布为本机 macOS arm64 Mach-O 文件，Linux 未能启动它；这是部署产物架构错误。systemd 在执行入口阶段即失败，IYUU 命令没有运行，因此没有发生写入、恢复、删除或下载。共享守护进程仍使用发布前已打开的旧 ELF 进程，但共享路径上的后续新进程同样需要修复。
+
+已使用 `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` 重新构建并核验为 Linux x86-64 ELF，随后用 guarded installer 原子更新共享、IYUU 周期和保护复核三个入口。统一 SHA-256 为 `81fd3272aa869775391b0db9d200640cd15b901898f787b7fbf07934ac5ebc08`。备份分别为 `/home/workplace/ptool.before-mkfjb_gh`、`ptool-iyuu-d6697d1f1759.before-r10fb9ta` 和 `ptool-iyuu-89913ccfbc5cc91cce23877ec5969b7593f9acfe8f1eedc19193c2511329b388.before-5bxi834d`。直接执行 `version` 已确认 `linux/amd64`，SELinux 仍为 Enforcing/bin_t。只清除了旧的 failed 状态，没有手工启动复核服务，等待 02:10 自然周期验证。
+
+`deploy/install-ptool.py` 现在发布前强制检查 Linux ELF 格式及目标主机架构，新增跨平台产物拒绝测试。部署测试共 59 项通过。
