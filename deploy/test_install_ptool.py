@@ -45,9 +45,10 @@ class InstallTests(unittest.TestCase):
             return self.labels.get(Path(args[-1]).stat().st_ino, 'user_home_t')
         return ''
 
-    def run_install(self, apply=True):
+    def run_install(self, apply=True, expected_context='bin_t'):
         return installer.install(self.source, self.old_sha, self.new_sha,
-                                 apply, self.target, self.lock)
+                                 apply, self.target, self.lock,
+                                 expected_context=expected_context)
 
     def test_preview_does_not_replace_or_relabel(self):
         result = self.run_install(False)
@@ -136,6 +137,16 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.labels[self.target.stat().st_ino], self.context)
         self.assertEqual(installer.digest(next(self.root.glob('ptool.before-*'))),
                          self.old_sha)
+
+    def test_non_executable_target_can_require_its_persistent_context(self):
+        self.context = 'system_u:object_r:lib_t:s0'
+        result = self.run_install(expected_context='lib_t')
+        self.assertTrue(result['published'])
+        self.assertEqual(self.labels[self.target.stat().st_ino], self.context)
+
+    def test_invalid_context_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, 'simple SELinux type'):
+            self.run_install(expected_context='bin_t; restorecon /')
 
 
 if __name__ == '__main__':

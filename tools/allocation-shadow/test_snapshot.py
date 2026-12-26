@@ -135,3 +135,62 @@ class AllocationTest(unittest.TestCase):
         self.assertEqual(report["tasks"], 3)
         self.assertEqual(report["seeding_bytes"], 200)
         self.assertEqual(report["protected_kinds"], {"official": 7})
+
+    def test_dynamic_official_is_separate_from_official_pool(self):
+        def task(category, tags):
+            return dict(category=category, tags=tags, size=100, amount_left=0,
+                        upspeed=0, state="stalledUP")
+
+        sync = dict(full_update=True, server_state=dict(free_space_on_disk=200),
+                    torrents={"a": task("official-seeding-hh", "site:hh, _official_point"),
+                              "b": task("dynamic-seeding-hh", "site:hh, _dynamic_official")})
+        data = snapshot.summarize(sync, {"hh"}, 50)
+        self.assertEqual(data["pools"]["hh"]["official"]["tasks"], 1)
+        self.assertEqual(data["pools"]["hh"]["dynamic_official"]["tasks"], 1)
+
+    def test_global_plan_preserves_floor_and_ranks_dynamic_official_highest(self):
+        data = dict(
+            free_bytes=50, reserve_bytes=50,
+            total={"remaining_bytes": 0},
+            allocation={"lifecycle_priority": {"maintenance": 5}},
+            pools={"maintenance": {
+                "ordinary_brush": {"tasks": 2, "logical_bytes": 20, "seeding_bytes": 20},
+                "official": {"tasks": 2, "logical_bytes": 30, "seeding_bytes": 30},
+                "dynamic_official": {"tasks": 2, "logical_bytes": 40, "seeding_bytes": 40},
+            }})
+        plan = snapshot.global_allocation_plan(data, site_floor_count=1, pressure_headroom_bytes=5)
+        self.assertEqual(plan["allocation_mode"], "pressure_review")
+        self.assertTrue(plan["release_allowed"])
+        self.assertEqual([x["kind"] for x in plan["reclaim_order"]],
+                         ["ordinary_brush", "official", "dynamic_official"])
+        self.assertEqual([x["releasable_tasks"] for x in plan["reclaim_order"]], [2, 2, 1])
+        self.assertEqual(sum(x["releasable_tasks"] for x in plan["reclaim_order"]), 5)
+        self.assertTrue(plan["physical_release_requires_asset_check"])
+
+        data["free_bytes"] = 100
+        plan = snapshot.global_allocation_plan(data, site_floor_count=1, pressure_headroom_bytes=5)
+        self.assertEqual(plan["allocation_mode"], "capacity_available")
+        self.assertFalse(plan["release_allowed"])
+        self.assertEqual(plan["reclaim_order"], [])
+
+    def test_global_plan_protects_lifecycle_obligations(self):
+        data = dict(
+            free_bytes=0, reserve_bytes=0, total={"remaining_bytes": 0},
+            allocation={"lifecycle_priority": {"new": 0}},
+            pools={"new": {"ordinary_brush": {"tasks": 3, "logical_bytes": 9,
+                                                   "seeding_bytes": 9}}})
+        plan = snapshot.global_allocation_plan(data, site_floor_count=1, pressure_headroom_bytes=5)
+        self.assertEqual(plan["reclaim_order"], [])
+        self.assertEqual(plan["admission_order"][0]["site"], "new")
+
+    def test_global_plan_holds_unverified_site_evidence(self):
+        data = dict(
+            free_bytes=0, reserve_bytes=0, total={"remaining_bytes": 0},
+            allocation={"lifecycle_priority": {"unknown": 5},
+                        "executor_policy": {"unknown": {"enabled": False}}},
+            pools={"unknown": {"official": {"tasks": 3, "logical_bytes": 9,
+                                                  "seeding_bytes": 9}}})
+        plan = snapshot.global_allocation_plan(data, site_floor_count=1, pressure_headroom_bytes=5)
+        self.assertEqual(plan["reclaim_order"], [])
+        self.assertEqual(plan["sites"]["unknown"]["kinds"][0]["reason"],
+                         "site_evidence_unverified")

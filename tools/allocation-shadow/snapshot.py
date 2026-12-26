@@ -50,9 +50,15 @@ def summarize(sync, sites, reserve):
         names = [tag[5:] for tag in tags if tag.startswith("site:")]
         owner = names[0] if len(names) == 1 and names[0] in sites else "unassigned"
         category = torrent["category"]
-        if owner != "unassigned" and (category == "official-seeding-" + owner or
-                                      (owner == "hh" and category == "官保")):
+        tags = {s.strip() for s in torrent["tags"].split(",")}
+        if category.startswith("dynamic-seeding-") or "_dynamic_official" in tags:
+            kind = "dynamic_official"
+        elif owner != "unassigned" and (category == "official-seeding-" + owner or
+                                        (owner == "hh" and category == "官保") or
+                                        "_official_point" in tags):
             kind = "official"
+        elif category == "_iyuu" and "_xseed" in tags:
+            kind = "iyuu"
         elif category == "_brush":
             kind = "ordinary_brush"
         elif category.startswith("assessment-"):
@@ -467,6 +473,124 @@ def shadow_plan(current):
                 verified_transfer_bytes=0)
 
 
+# The global allocator is deliberately a report-only layer.  Its ranks express
+# the ordering agreed by the lifecycle policy, while each concrete executor
+# still has to re-read its own site, task and shared-content evidence.
+RELEASE_RANK = {
+    "ordinary_brush": 10,
+    "iyuu": 20,
+    "other": 30,
+    "official": 40,
+    "dynamic_official": 50,
+    "assessment": 60,
+    "qingwa_progress": 60,
+}
+PROTECTED_KINDS = {"assessment", "qingwa_progress"}
+
+
+def global_allocation_plan(current, site_floor_count=1, pressure_headroom_bytes=5 * 2**30):
+    """Build a conservative cross-module allocation plan without mutations.
+
+    A site floor is enforced on the total site task count.  The report keeps
+    dynamic official seeding above ordinary official seeding in the release
+    order and refuses to turn logical bytes into physical savings without a
+    later per-asset reference check.
+    """
+    if type(site_floor_count) is not int or site_floor_count < 0:
+        raise ValueError("invalid site floor")
+    if type(pressure_headroom_bytes) is not int or pressure_headroom_bytes < 0:
+        raise ValueError("invalid pressure headroom")
+    free = current.get("free_bytes")
+    reserve = current.get("reserve_bytes")
+    total = current.get("total") or {}
+    remaining = total.get("remaining_bytes")
+    if any(type(value) is not int or value < 0 for value in (free, reserve, remaining)):
+        raise ValueError("incomplete allocation accounting")
+    headroom = free - reserve - remaining
+    pressure = max(0, pressure_headroom_bytes - headroom)
+    if pressure:
+        mode = "pressure_review"
+    elif headroom < 4 * pressure_headroom_bytes:
+        mode = "tight_capacity"
+    else:
+        mode = "capacity_available"
+    # A healthy disk does not authorize cleanup.  An explicit new-site or
+    # download demand appears as remaining bytes and moves the plan into the
+    # pressure lane before any executor can receive candidates.
+    release_allowed = mode == "pressure_review"
+
+    priorities = (current.get("allocation") or {}).get("lifecycle_priority", {})
+    policies = (current.get("allocation") or {}).get("executor_policy", {})
+    pools = current.get("pools") or {}
+    reclaim = []
+    sites = {}
+    for name, kinds in sorted(pools.items()):
+        priority = priorities.get(name, 5)
+        try:
+            priority = int(priority)
+        except (TypeError, ValueError):
+            priority = 99
+        total_tasks = sum(max(0, int(item.get("tasks", 0))) for item in kinds.values())
+        floor = min(site_floor_count, total_tasks)
+        stage = "assessment" if priority == 0 else "obligation" if priority <= 2 else "maintenance"
+        policy = policies.get(name)
+        unverified = isinstance(policy, dict) and policy.get("enabled") is False
+        release_capacity = (max(0, total_tasks - floor)
+                            if release_allowed and not unverified and stage == "maintenance" else 0)
+        rows = []
+        # Allocate one site's release budget across all pools.  Applying the
+        # floor independently to every pool could otherwise release every
+        # task when a site has several pools.
+        for kind, item in sorted(kinds.items(),
+                                 key=lambda pair: (RELEASE_RANK.get(pair[0], 30), pair[0])):
+            tasks = max(0, int(item.get("tasks", 0)))
+            logical = max(0, int(item.get("logical_bytes", 0)))
+            seeding = max(0, int(item.get("seeding_bytes", 0)))
+            # Dynamic and ordinary official pools may be considered only when
+            # the site is in maintenance.  Their relative retention weights
+            # then decide which one is reviewed first under pressure.
+            protected = (unverified or kind in PROTECTED_KINDS or stage != "maintenance")
+            releasable_tasks = 0 if protected else min(tasks, release_capacity)
+            release_capacity -= releasable_tasks
+            releasable_bytes = (seeding * releasable_tasks // tasks) if tasks else 0
+            row = dict(site=name, kind=kind, tasks=tasks,
+                       logical_bytes=logical, seeding_bytes=seeding,
+                       retention_weight=RELEASE_RANK.get(kind, 30),
+                       protected=protected, releasable_tasks=releasable_tasks,
+                       releasable_bytes=releasable_bytes,
+                       physical_release_requires_asset_check=True,
+                       release_allowed=release_allowed,
+                       reason=("site_evidence_unverified" if unverified else
+                               "lifecycle_obligation" if protected else
+                               "capacity_available" if not release_allowed else
+                               "site_floor" if tasks and releasable_tasks == 0 else
+                               "low_weight_candidate"))
+            rows.append(row)
+            if release_allowed and releasable_tasks:
+                reclaim.append(row)
+        sites[name] = dict(priority=priority, stage=stage, total_tasks=total_tasks,
+                           minimum_retained_tasks=floor,
+                           site_empty_protected=True, kinds=rows)
+
+    reclaim.sort(key=lambda row: (row["retention_weight"], -row["releasable_bytes"],
+                                 -sites[row["site"]]["priority"], row["site"], row["kind"]))
+    admission = []
+    for name, item in sites.items():
+        if item["priority"] <= 2:
+            admission.append(dict(site=name, priority=item["priority"], stage=item["stage"],
+                                  reason="lifecycle_or_upgrade_obligation",
+                                  requires_site_executor_confirmation=True))
+    admission.sort(key=lambda item: (item["priority"], item["site"]))
+    return dict(mode="shadow", allocation_mode=mode,
+                headroom_bytes=max(0, headroom), pressure_bytes=pressure,
+                release_allowed=release_allowed,
+                site_floor_count=site_floor_count,
+                physical_release_requires_asset_check=True,
+                shared_content_policy="never_count_logical_release_as_physical",
+                max_release_batch_bytes=8 * 2**30,
+                admission_order=admission, reclaim_order=reclaim, sites=sites)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -476,6 +600,7 @@ if __name__ == "__main__":
         current = snapshot(args.config, args.output)
         current["qingwa_observed_rates"] = rolling_progress(args.output, current)
         current["allocation"] = shadow_plan(current)
+        current["global_allocation"] = global_allocation_plan(current)
         output = write_snapshot(args.output, current)
         print(output.name)
     except Exception as error:

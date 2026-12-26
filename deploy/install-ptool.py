@@ -59,9 +59,12 @@ def temporary(target, suffix):
     return Path(name)
 
 
-def install(source, current_sha, artifact_sha, apply=False, target=TARGET, lock=LOCK):
+def install(source, current_sha, artifact_sha, apply=False, target=TARGET, lock=LOCK,
+            expected_context='bin_t'):
     for value in (current_sha, artifact_sha):
         require(re.fullmatch('[0-9a-f]{64}', value), 'Expected a lowercase SHA-256')
+    require(re.fullmatch('[A-Za-z0-9_]+', expected_context),
+            'Expected a simple SELinux type')
     # A separate lock serializes cooperating deployers without taking the client
     # task lock. The hash/inode checks also detect intervening external installs.
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -77,10 +80,10 @@ def install(source, current_sha, artifact_sha, apply=False, target=TARGET, lock=
         require(digest(source) == artifact_sha, 'Artifact SHA mismatch')
         require(identity(target) == before, 'Production file changed during verification')
         expected = command('matchpathcon', '-n', str(target))
-        # This host has a persistent bin_t mapping. Never create/change that
-        # mapping here or infer a suitable type from the staging directory.
-        require(len(expected.split(':')) >= 4 and expected.split(':')[2] == 'bin_t',
-                'Persistent executable context must be reviewed')
+        # Use the target's persistent mapping. Never create/change that mapping
+        # here or infer a suitable type from the staging directory.
+        require(len(expected.split(':')) >= 4 and expected.split(':')[2] == expected_context,
+                'Persistent SELinux context must be reviewed')
         command('matchpathcon', '-V', str(target))
         report = {'target': str(target), 'previous_sha256': current_sha,
                   'artifact_sha256': artifact_sha, 'expected_context': expected,
@@ -143,12 +146,15 @@ def main():
     parser.add_argument('--expected-artifact-sha', required=True)
     parser.add_argument('--target', type=Path, default=TARGET,
                         help='Executable path to publish (default: shared /home/workplace/ptool)')
+    parser.add_argument('--expected-context', default='bin_t',
+                        help='SELinux type required at the target (default: bin_t)')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     try:
         require(os.geteuid() == 0, 'Run as root on the production server')
         result = install(args.artifact, args.expected_current_sha,
-                         args.expected_artifact_sha, args.apply, target=args.target)
+                         args.expected_artifact_sha, args.apply, target=args.target,
+                         expected_context=args.expected_context)
     except Exception as error:
         print(json.dumps({'ok': False, 'error': str(error)}))
         return 1

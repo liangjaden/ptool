@@ -10,7 +10,7 @@ python3 /tmp/install-ptool.py /tmp/ptool-candidate \
   --expected-artifact-sha <本地构建SHA256>
 ```
 
-核实版本来源和适用范围后，同一命令加 `--apply` 才发布。预检会创建或取得专用部署锁，不修改程序或标签。脚本要求当前 SELinux 为 Enforcing、持久规则为本站已配置的 `bin_t`、现有程序标签验证通过；不修改 SELinux 策略。若当前标签已错，先核对版本，再对现有文件执行 `restorecon` 和 `matchpathcon -V`，保留独立修复记录。
+核实版本来源和适用范围后，同一命令加 `--apply` 才发布。预检会创建或取得专用部署锁，不修改程序或标签。脚本要求当前 SELinux 为 Enforcing、持久规则为目标要求的类型（默认是本站已配置的 `bin_t`，非执行的库目录可显式传入 `--expected-context lib_t`）、现有程序标签验证通过；不修改 SELinux 策略。若当前标签已错，先核对版本，再对现有文件执行 `restorecon` 和 `matchpathcon -V`，保留独立修复记录。
 
 发布过程持有 `/root/.config/ptool/deployment.lock`，核对当前程序及构建哈希，在目标目录创建暂存文件，按**最终路径的持久规则**标注新 inode 后才原子替换；保留旧程序备份，发布前再次检查原文件身份和哈希，发布后执行 `restorecon`、`matchpathcon -V` 并核对内容及 Enforcing。不能只对临时文件路径运行 `restorecon`，该路径可能仍匹配 `user_home_t`。
 
@@ -18,7 +18,7 @@ python3 /tmp/install-ptool.py /tmp/ptool-candidate \
 
 本脚本不运行 ptool，不更新配置，不重启守护进程、客户端或 systemd 服务，不改变定时器或任务。NicePT 当前有意停止新增的状态应继续保留。测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy -p 'test_*.py' -v`；自动化测试模拟 SELinux 命令，真实服务器另做只读预检。
 
-已有的独立版本化入口也可以复用同一安装器，显式传入 `--target /usr/local/bin/<entry>` 并核对该入口的当前 SHA。这样仍使用同一部署锁、原子替换、备份和 SELinux 校验，不直接覆盖正在运行的进程；下一次服务轮次才加载新 inode。
+已有的独立版本化入口也可以复用同一安装器，显式传入 `--target /usr/local/bin/<entry>` 并核对该入口的当前 SHA。非执行脚本目录按目标的持久规则传入 `--expected-context`。这样仍使用同一部署锁、原子替换、备份和 SELinux 校验，不直接覆盖正在运行的进程；下一次服务轮次才加载新 inode。
 
 Piggo 使用独立入口及安装器 `install-piggo-ratio.py`，不替换共享程序。安装器校验当前配置、共享程序和候选程序三个 SHA-256，仅更新 Piggo 的 API/分享率字段并安装尚未启用的 service/timer。完成 API 状态及只读候选验证后，由下述总调度接手执行，详细准入及 H&R 保留规则见 [Piggo 方案](../docs/piggo-migration.md)。
 
@@ -67,3 +67,5 @@ IYUU 计划任务使用 `ptool-iyuu-718319b1861b`。在无限量双队列模式�
 * 仅复查有托管标签、_iyuu 分类、_xseed_pending、零下载且明确暂停的任务。已记录的分片冲突和不完整组合继续跳过。已完整的暂停任务需重新比对源和目标的元数据、路径与文件完整性，分片完全相同才可快速恢复。其余执行完整校验，观察到 qB 实际校验后重新核对双方，恢复前再次确认零下载。
 * 只读校验查询超时最多重试两次，临时延长读超时至最多 90 秒，完整校验长时间运行时轮询间隔增至 4 秒。确认仍受保护且停止后可隔离，周期脚本安排后续复核。读超时耗尽且无法确认暂停时先等待新快照，写入结果未知仍需人工复核。不会自动重放添加或恢复请求。
 * 每次采样最多查询 4 个未显示 Tracker 的任务，单任务至少间隔 15 分钟。tracker.json 只保存任务哈希、观察时间与状态，不保存地址或错误正文。状态页显示持续 30 分钟未见 Tracker 的数量和最近 30 分钟抽查。未主动触发重新汇报。qB 登录和列表耗时记录在 ptool-iyuu-sample 的 journal 中。缓存阶段读取 Audiences 共享预算的冷却时间，不改变站点请求上限。
+
+未确认写入会进入 `apply_review_pending` 门禁。该状态只允许重新读取客户端并启动受保护的 pending 复核，待验清零后才会安排下一轮缓存重试，不能由定时器直接重放未知写入。全局容量影子报告中的 `global_allocation` 只读列出考核/升级优先级、站点最低保留和低收益回收审查顺序。维护阶段普通刷流和 IYUU 先于官保，动态官保权重高于官保；账号、站规或共享物理引用证据不足时保持保护。

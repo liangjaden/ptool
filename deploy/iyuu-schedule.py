@@ -26,6 +26,7 @@ SCAN = BASE + ["--new-only", "--include-brush", "--min-torrent-size=-1",
 TAGS = {"iyuu-managed", "iyuu-full-20261223", "iyuu-20261223-200"}
 ACTIVE = {"stalledUP", "uploading", "forcedUP"}
 HOLD = re.compile(r"AuthHold ([\w-]+)|from site ([\w-]+): .*?status[= ]40[13]\b", re.I)
+REVIEW_INTERVAL = 600
 
 
 def live(unit):
@@ -240,6 +241,12 @@ def retry_state(lines, now):
 def plan(state, now, initial):
     if initial:
         return "wait"
+    # An unconfirmed write is a separate state from the normal daily review.
+    # Keep it in the review lane until the pending inventory has been checked
+    # and the protected recovery worker has finished.  This prevents a failed
+    # apply from becoming stuck until the next day or being replayed blindly.
+    if state.get("apply_review_pending"):
+        return "review" if state.get("review_due", 0) <= now.timestamp() else "wait"
     if now.hour*60+now.minute < 260 or state.get("attempt")==str(now.date()):
         if 0 < state.get("retry_at",0) <= now.timestamp():
             return "cache"
@@ -272,9 +279,15 @@ def finish_apply(state, lines, result, selected, started, now):
                              and ("deadline exceeded" in line or "timeout" in line.lower()) for line in lines)
                      and not any("pause is unconfirmed" in line for line in lines))
         if observation:
-            state["review_due"]=now+600
+            state["review_due"]=now+REVIEW_INTERVAL
             state["verify_pause"]=True
-        state["retry_at"]=now+600 if observation or (inventory and not blocked) else 0
+        elif not blocked and not inventory:
+            # The command outcome is unknown.  Do not schedule the same write
+            # again.  A later cycle must inspect qB and let the protected
+            # recovery worker settle any pending task first.
+            state["apply_review_pending"] = True
+            state["review_due"] = now + REVIEW_INTERVAL
+        state["retry_at"]=now+REVIEW_INTERVAL if observation or (inventory and not blocked) else 0
         return False
     if any(line.startswith("Isolated ") for line in lines):
         state["review_due"]=now+600
@@ -302,6 +315,15 @@ def cycle(db, preview=False):
     today = str(now.date())
     initial = (live("ptool-iyuu-full.service") or live("ptool-iyuu-resume.service") or live("ptool-iyuu-optimized.service") or (live("ptool-iyuu-split.service") or live("ptool-iyuu-pieces.service")))
     state = load("schedule.json")
+    # Older scheduler versions recorded an unconfirmed apply only in the
+    # human-readable result.  Promote that durable evidence once, so the
+    # bounded review state machine also handles an upgrade in place.
+    if (not preview and "执行未确认" in str(state.get("result", "")) and
+            not state.get("apply_review_pending")):
+        state["apply_review_pending"] = True
+        state["review_due"] = int(time.time())
+        state["retry_at"] = 0
+        write("schedule.json", json.dumps(state, ensure_ascii=False))
     action = plan(state, now, initial)
     print("plan",action,flush=True)
     if preview or action=="wait":
@@ -332,6 +354,23 @@ def cycle(db, preview=False):
             save("等待确认客户端暂停状态")
             return
         state.pop("verify_pause")
+    if state.get("apply_review_pending"):
+        # Never let the scheduler start a new write while a previous outcome
+        # is unresolved.  The recovery unit is the only permitted writer in
+        # this phase and gets a fresh inventory on every review interval.
+        if report["pending"]:
+            if not live("ptool-iyuu-recover.service"):
+                subprocess.run(["systemctl", "start", "--no-block", "ptool-iyuu-recover.service"], check=True)
+            state["review_due"] = int(time.time()) + REVIEW_INTERVAL
+            state["review"] = today
+            save("上轮未确认，已安排保护复核")
+            return
+        state.pop("apply_review_pending")
+        state.pop("review_due", None)
+        state["retry_at"] = int(time.time()) + REVIEW_INTERVAL
+        state["review"] = today
+        save("上轮未确认已复核，安排缓存重试")
+        return
     def run(args, suffix):
         with (DIR/(today+"-"+suffix+".log")).open("a") as f:
             return subprocess.run(args,stdout=f,stderr=subprocess.STDOUT).returncode

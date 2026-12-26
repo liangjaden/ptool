@@ -19,6 +19,10 @@ class Schedule(unittest.TestCase):
         self.assertEqual(iyuu.plan(state,now+dt.timedelta(days=4),False),"full")
         state["attempt"]="2026-12-23"
         self.assertEqual(iyuu.plan(state,now,False),"review")
+        state.update(apply_review_pending=True, review_due=int(now.timestamp())-1)
+        self.assertEqual(iyuu.plan(state,now,False),"review")
+        state["review_due"] = int(now.timestamp()) + 600
+        self.assertEqual(iyuu.plan(state,now,False),"wait")
 
     def test_stats(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +83,13 @@ class RetryPlan(unittest.TestCase):
             self.assertFalse(iyuu.finish_apply(state,lines,code,[],10,100))
             self.assertEqual(state["backlog"],old)
             self.assertEqual(state["retry_at"],next_due)
+
+    def test_unknown_apply_enters_review_without_retrying_write(self):
+        state={"backlog":{"hh":{"remaining":3,"deferred":0,"reason":"","until":50}}}
+        self.assertFalse(iyuu.finish_apply(state,["fatal transport exit"],1,[],10,100))
+        self.assertTrue(state["apply_review_pending"])
+        self.assertEqual(state["retry_at"],0)
+        self.assertEqual(state["review_due"],100+iyuu.REVIEW_INTERVAL)
 
     def test_site_due_merge(self):
         state={"backlog":{"zmpt":{"until":5},"hh":{"until":1000}}}
