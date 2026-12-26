@@ -51,3 +51,19 @@ func TestSelectCandidatesTreatsOneTorrentWithMultipleSiteBindingsAsOneDelete(t *
 		t.Fatalf("expected grouped bindings to be one physical candidate: %+v", selected)
 	}
 }
+
+func TestExactBindingSiteTagsRejectUnrecordedSiteBinding(t *testing.T) {
+	torrent := &client.Torrent{Tags: []string{"_xseed", "site:alpha", "site:beta"}}
+	bindings := []iyuu.Binding{{SiteName: "alpha"}}
+	if hasExactBindingSiteTags(torrent, bindings) {
+		t.Fatal("unrecorded site tag must block physical reclaim")
+	}
+}
+
+func TestExactBindingSiteTagsAllowsAllRecordedSitesAndIgnoresAllMarker(t *testing.T) {
+	torrent := &client.Torrent{Tags: []string{"_xseed", "site:alpha", "site:beta", "site:_all"}}
+	bindings := []iyuu.Binding{{SiteName: "alpha"}, {SiteName: "beta"}}
+	if !hasExactBindingSiteTags(torrent, bindings) {
+		t.Fatal("matching binding and site tag sets should be reclaimable")
+	}
+}

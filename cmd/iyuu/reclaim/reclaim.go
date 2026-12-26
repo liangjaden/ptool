@@ -6,6 +6,7 @@ package reclaim
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -123,7 +124,7 @@ func run(c *cobra.Command, args []string) error {
 			return fmt.Errorf("refresh reclaim target %s: %w", item.binding.LocalInfoHash, err)
 		}
 		if current.Category != "_iyuu" || !current.HasTag(client.XseedPendingTag) && !current.HasTag("_xseed") || current.Downloaded != 0 || !current.IsFullComplete() ||
-			!hasAllBindingSiteTags(current, item.bindings) {
+			!hasExactBindingSiteTags(current, item.bindings) {
 			return fmt.Errorf("reclaim target %s changed or is not a complete zero-download IYUU binding", current.InfoHash)
 		}
 		deleteFiles := item.freeBytes > 0
@@ -183,7 +184,8 @@ func buildCandidates(ci client.Client, torrents []*client.Torrent, bindings []iy
 			continue
 		}
 		t := byHash[hash]
-		if t == nil || t.Category != "_iyuu" || !t.HasTag("_xseed") || t.Downloaded != 0 || !t.IsFullComplete() || t.ContentPath == "" || t.IsBrushProtected() {
+		if t == nil || t.Category != "_iyuu" || !t.HasTag("_xseed") || t.Downloaded != 0 || !t.IsFullComplete() || t.ContentPath == "" || t.IsBrushProtected() ||
+			!hasExactBindingSiteTags(t, grouped) {
 			continue
 		}
 		shared, err := ci.GetTorrentsByContentPath(t.ContentPath)
@@ -278,12 +280,34 @@ func bindingSites(bindings []iyuu.Binding) string {
 	return fmt.Sprint(names)
 }
 
-func hasAllBindingSiteTags(torrent *client.Torrent, bindings []iyuu.Binding) bool {
+// hasExactBindingSiteTags prevents a stale or incomplete local binding ledger
+// from turning an unrecorded site tag into a physical file deletion. Every
+// site tag on the live qB task must have a matching active/drain binding, and
+// every binding selected for the task must still be represented on the task.
+func hasExactBindingSiteTags(torrent *client.Torrent, bindings []iyuu.Binding) bool {
 	if torrent == nil {
 		return false
 	}
+	expected := map[string]bool{}
 	for _, binding := range bindings {
-		if !torrent.HasTag(client.GenerateTorrentTagFromSite(binding.SiteName)) {
+		name := strings.TrimSpace(binding.SiteName)
+		if name != "" && name != "_all" {
+			expected[name] = true
+		}
+	}
+	actual := map[string]bool{}
+	for _, tag := range torrent.Tags {
+		name, ok := strings.CutPrefix(strings.TrimSpace(tag), "site:")
+		name = strings.TrimSpace(name)
+		if ok && name != "" && name != "_all" {
+			actual[name] = true
+		}
+	}
+	if len(actual) != len(expected) {
+		return false
+	}
+	for name := range expected {
+		if !actual[name] {
 			return false
 		}
 	}
