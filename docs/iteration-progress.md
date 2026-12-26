@@ -135,3 +135,11 @@ IYUU、青蛙、考核和普通刷流使用 b1a8edfef0ae，Piggo 受限入口为
 ### 2026-12-24 15:57 校验恢复与观察
 
 调度脚本切换到 d6697d1f1759，生产原件备份 ptool-iyuu-status.before-_ziixhi8，第二次脚本更新前备份 ptool-iyuu-status.before-15fj3p70，状态备份 /root/ptool-auto.VIK0N6XC/before.json。15:24 超时后重查 3 个完整暂停目标，39 GiB 青蛙与源分片、布局一致，已恢复。34.6 GiB 青蛙完整复查启动，另有 111.85 GiB HDHome 等待。独立复核和缓存续跑并行，原 9 条不完整任务不恢复。首次即时检查的 47 条未显示 Tracker 的任务均为更新中。监测期间 sda 忙碌率样本为 79%–92%，qB 多次出现大量主缺页，15:58 登录耗时 13.28 秒。没有证据能将所有超时归于单一原因。没有重启 qB 或改变其全局设置。
+
+### 2026-12-26 IYUU 回收调度器上线复核
+
+已清理并确认分支引用。`codex/nicept-assessment` 早已快进合并到 `master`，当前没有残留本地工作树或未合并分支；远端只保留 `origin/master`。执行 Git 垃圾回收后，源码对象无可回收垃圾。
+
+受限回收调度器已通过 53 项部署保护测试，生产入口 `/usr/local/bin/ptool-iyuu-reclaim-dispatch` 的 SHA-256 为 `42f9134b797a4aff94a8da7127dd6ebd91d32a27cd1aa4058b6e1620fdf7503b`，SELinux 仍为 Enforcing 且入口为 `bin_t`。`ptool-iyuu-reclaim.timer` 已启用，每轮最多释放 8 GiB、最多处理两个 IYUU 绑定，qB 全部未完成字节均计入保护预算，低收益候选仍受站点最低保留数、硬义务、共享物理内容和实时状态复核约束。
+
+首轮生产复核发现 qB 5.x 的空闲空间字段不在 `transfer/info`，调度器已补充从 `sync/maindata.server_state` 读取并部署。修复后手动启动一次服务，审计事件为 `no_pressure`，空闲空间约 2.01 TiB、未完成约 77.7 GiB，qB 任务数前后均为 17111，没有发生解绑或删除。此前两条 `hold_error` 记录保留作为故障审计，不代表发生过数据删除。后续压力轮次仍只会按需小批量执行，无法确认客户端、账本或复核状态时保持 hold。

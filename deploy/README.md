@@ -50,6 +50,8 @@ IYUU 计划任务使用 `ptool-iyuu-718319b1861b`。在无限量双队列模式�
 
 分站记录保存在 iyuu.db 的 meta，键为 xseed-queue:<客户端>:<站点>。每次根据当前源、已存在任务、历史托管清单、404 和冲突记录重建候选。失败目标按站点 ID、种子 ID 和目标哈希延后 1 小时，元数据无效或文件不匹配延后 24 小时。先处理新目标，再处理到期的失败目标。发生未确认写入等批次错误时停止缓存自动续跑并复核日志。查看运行状态用 ptool-iyuu-status，查看只读调度计划用 ptool-iyuu-status plan。
 
+* `ptool-iyuu-reclaim.timer` 只在显式启用文件存在且磁盘低于保留线时运行。它把 qB 全部未完成任务计入保护预算，每轮最多释放 8 GiB、最多两个 IYUU 绑定，并调用 `ptool iyuu reclaim` 的共享文件和站点保留线检查。qB 5.x 从 `sync/maindata.server_state` 读取空闲空间，旧版本仍兼容 `transfer/info`。客户端有错误、账本读取失败或复核服务运行时只记录 hold，不删除任务。没有压力时只写 `no_pressure` 审计事件。
+
 已确认的辅种绑定另存于 iyuu.db 的 bindings 表。`ptool iyuu reclaim <client> --demand <size>` 默认只输出按站点保留线筛选后的解绑计划。只有显式增加 `--apply` 才会执行小批量解绑。该命令没有默认定时器，空间调度器必须先确认真实受益方再调用。共享物理内容默认跳过，避免把逻辑解绑误报成物理空间释放。
 
 ### 2026-12-24 13:02 缓存队列恢复

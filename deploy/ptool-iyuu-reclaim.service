@@ -1,0 +1,14 @@
+[Unit]
+Description=Bounded IYUU reclaim on local disk pressure
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+WorkingDirectory=/root
+UMask=0077
+ExecStart=/usr/bin/python3 -B /usr/local/bin/ptool-iyuu-reclaim-dispatch --config /root/.config/ptool/ptool.toml --apply
+TimeoutStartSec=180
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/root/.config/ptool /var/log/ptool

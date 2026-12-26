@@ -1,0 +1,12 @@
+[Unit]
+Description=Check bounded IYUU reclaim demand every ten minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+RandomizedDelaySec=60s
+Persistent=true
+Unit=ptool-iyuu-reclaim.service
+
+[Install]
+WantedBy=timers.target
