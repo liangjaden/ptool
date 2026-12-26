@@ -30,7 +30,7 @@ type apiTorrentContent struct {
 	Size         int64   `json:"size"`         // File size (bytes)
 	Progress     float64 `json:"progress"`     // File progress (percentage/100)
 	Priority     int64   `json:"priority"`     // File priority. 0: Do not download. 7 (max), 6(high), 1(normal) prio
-	Is_seed      bool    `json:"is_seed"`      // True if file is seeding/complete
+	Is_seed      *bool   `json:"is_seed"`      // True if file is seeding/complete
 	Piece_range  []int64 `json:"piece_range"`  // array	The first number is the starting piece index and the second number is the ending piece index (inclusive)
 	Availability float64 `json:"availability"` // Percentage of file pieces currently available (percentage/100)
 }
@@ -91,51 +91,53 @@ type apiTorrentProperties struct {
 }
 
 type apiTorrentInfo struct {
-	Added_on           int64   `json:"added_on"`           //	integer	Time (Unix Epoch) when the torrent was added to the client
-	Amount_left        int64   `json:"amount_left"`        //	integer	Amount of data left to download (bytes)
-	Auto_tmm           bool    `json:"auto_tmm"`           //	bool	Whether this torrent is managed by Automatic Torrent Management
-	Availability       float64 `json:"availability"`       //	float	Percentage of file pieces currently available
-	Category           string  `json:"category"`           //	string	Category of the torrent
-	Completed          int64   `json:"completed"`          //	integer	Amount of transfer data completed (bytes)
-	Completion_on      int64   `json:"completion_on"`      //	integer	Time (Unix Epoch) when the torrent completed
-	Content_path       string  `json:"content_path"`       //	string	Absolute path of torrent content (root path for multifile torrents; absolute file path for singlefile torrents)
-	Dl_limit           int64   `json:"dl_limit"`           //	integer	Torrent download speed limit (bytes/s). -1 if ulimited.
-	Dlspeed            int64   `json:"dlspeed"`            //	integer	Torrent download speed (bytes/s)
-	Downloaded         int64   `json:"downloaded"`         //	integer	Amount of data downloaded
-	Downloaded_session int64   `json:"downloaded_session"` //	integer	Amount of data downloaded this session
-	Eta                int64   `json:"eta"`                //	integer	Torrent ETA (seconds)
-	F_l_piece_prio     bool    `json:"f_l_piece_prio"`     //	bool	True if first last piece are prioritized
-	Force_start        bool    `json:"force_start"`        //	bool	True if force start is enabled for this torrent
-	Hash               string  `json:"hash"`               //	string	Torrent hash
-	Last_activity      int64   `json:"last_activity"`      //	integer	Last time (Unix Epoch) when a chunk was downloaded/uploaded
-	Magnet_uri         string  `json:"magnet_uri"`         //	string	Magnet URI corresponding to this torrent
-	Max_ratio          float64 `json:"max_ratio"`          //	float	Maximum share ratio until torrent is stopped from seeding/uploading
-	Max_seeding_time   int64   `json:"max_seeding_time"`   //	integer	Maximum seeding time (seconds) until torrent is stopped from seeding
-	Name               string  `json:"name"`               //	string	Torrent name
-	Num_complete       int64   `json:"num_complete"`       //	integer	Number of seeds in the swarm
-	Num_incomplete     int64   `json:"num_incomplete"`     //	integer	Number of leechers in the swarm
-	Num_leechs         int64   `json:"num_leechs"`         //	integer	Number of leechers connected to
-	Num_seeds          int64   `json:"num_seeds"`          //	integer	Number of seeds connected to
-	Priority           int64   `json:"priority"`           //	integer	Torrent priority. Returns -1 if queuing is disabled or torrent is in seed mode
-	Progress           float64 `json:"progress"`           //	float	Torrent progress (percentage/100)
-	Ratio              float64 `json:"ratio"`              //	float	Torrent share ratio. Max ratio value: 9999.
-	Ratio_limit        float64 `json:"ratio_limit"`        //	float	TODO (what is different from max_ratio?)
-	Save_path          string  `json:"save_path"`          //	string	Path where this torrent's data is stored
-	Seeding_time       int64   `json:"seeding_time"`       //	integer	Torrent elapsed time while complete (seconds)
-	Seeding_time_limit int64   `json:"seeding_time_limit"` //	integer	TODO (what is different from max_seeding_time?) seeding_time_limit is a per torrent setting when Automatic Torrent Management is disabled furthermore then max_seeding_time is set to seeding_time_limit for this torrent. If Automatic Torrent Management is enabled the value is -2. And if max_seeding_time is unset it have a default value -1.
-	Seen_complete      int64   `json:"seen_complete"`      //	integer	Time (Unix Epoch) when this torrent was last seen complete
-	Seq_dl             bool    `json:"seq_dl"`             //	bool	True if sequential download is enabled
-	Size               int64   `json:"size"`               //	integer	Total size (bytes) of files selected for download
-	State              string  `json:"state"`              //	string	Torrent state. See table here below for the possible values
-	Super_seeding      bool    `json:"super_seeding"`      //	bool	True if super seeding is enabled
-	Tags               string  `json:"tags"`               //	string	Comma-concatenated tag list of the torrent
-	Time_active        int64   `json:"time_active"`        //	integer	Total active time (seconds)
-	Total_size         int64   `json:"total_size"`         //	integer	Total size (bytes) of all file in this torrent (including unselected ones)
-	Tracker            string  `json:"tracker"`            //	string	The first tracker with working status. Returns empty string if no tracker is working.
-	Up_limit           int64   `json:"up_limit"`           //	integer	Torrent upload speed limit (bytes/s). -1 if ulimited.
-	Uploaded           int64   `json:"uploaded"`           //	integer	Amount of data uploaded
-	Uploaded_session   int64   `json:"uploaded_session"`   //	integer	Amount of data uploaded this session
-	Upspeed            int64   `json:"upspeed"`            //	integer	Torrent upload speed (bytes/s)
+	Added_on                    int64    `json:"added_on"`                    //	integer	Time (Unix Epoch) when the torrent was added to the client
+	Amount_left                 int64    `json:"amount_left"`                 //	integer	Amount of data left to download (bytes)
+	Auto_tmm                    bool     `json:"auto_tmm"`                    //	bool	Whether this torrent is managed by Automatic Torrent Management
+	Availability                float64  `json:"availability"`                //	float	Percentage of file pieces currently available
+	Category                    string   `json:"category"`                    //	string	Category of the torrent
+	Completed                   int64    `json:"completed"`                   //	integer	Amount of transfer data completed (bytes)
+	Completion_on               int64    `json:"completion_on"`               //	integer	Time (Unix Epoch) when the torrent completed
+	Content_path                string   `json:"content_path"`                //	string	Absolute path of torrent content (root path for multifile torrents; absolute file path for singlefile torrents)
+	Dl_limit                    int64    `json:"dl_limit"`                    //	integer	Torrent download speed limit (bytes/s). -1 if ulimited.
+	Dlspeed                     int64    `json:"dlspeed"`                     //	integer	Torrent download speed (bytes/s)
+	Downloaded                  int64    `json:"downloaded"`                  //	integer	Amount of data downloaded
+	Downloaded_session          int64    `json:"downloaded_session"`          //	integer	Amount of data downloaded this session
+	Eta                         int64    `json:"eta"`                         //	integer	Torrent ETA (seconds)
+	F_l_piece_prio              bool     `json:"f_l_piece_prio"`              //	bool	True if first last piece are prioritized
+	Force_start                 bool     `json:"force_start"`                 //	bool	True if force start is enabled for this torrent
+	Hash                        string   `json:"hash"`                        //	string	Torrent hash
+	Last_activity               int64    `json:"last_activity"`               //	integer	Last time (Unix Epoch) when a chunk was downloaded/uploaded
+	Magnet_uri                  string   `json:"magnet_uri"`                  //	string	Magnet URI corresponding to this torrent
+	Max_ratio                   *float64 `json:"max_ratio"`                   // Effective ratio stopping limit; nil means unknown.
+	Max_seeding_time            *int64   `json:"max_seeding_time"`            // Effective seeding stopping limit (minutes).
+	Max_inactive_seeding_time   *int64   `json:"max_inactive_seeding_time"`   // Effective inactive seeding stopping limit (minutes).
+	Name                        string   `json:"name"`                        //	string	Torrent name
+	Num_complete                int64    `json:"num_complete"`                //	integer	Number of seeds in the swarm
+	Num_incomplete              int64    `json:"num_incomplete"`              //	integer	Number of leechers in the swarm
+	Num_leechs                  int64    `json:"num_leechs"`                  //	integer	Number of leechers connected to
+	Num_seeds                   int64    `json:"num_seeds"`                   //	integer	Number of seeds connected to
+	Priority                    int64    `json:"priority"`                    //	integer	Torrent priority. Returns -1 if queuing is disabled or torrent is in seed mode
+	Progress                    float64  `json:"progress"`                    //	float	Torrent progress (percentage/100)
+	Ratio                       float64  `json:"ratio"`                       //	float	Torrent share ratio. Max ratio value: 9999.
+	Ratio_limit                 *float64 `json:"ratio_limit"`                 // Per-torrent ratio setting; -2 inherits the global setting.
+	Save_path                   string   `json:"save_path"`                   //	string	Path where this torrent's data is stored
+	Seeding_time                int64    `json:"seeding_time"`                //	integer	Torrent elapsed time while complete (seconds)
+	Seeding_time_limit          *int64   `json:"seeding_time_limit"`          // Per-torrent seeding setting (minutes); -2 inherits global.
+	Inactive_seeding_time_limit *int64   `json:"inactive_seeding_time_limit"` // Per-torrent inactive seeding setting (minutes).
+	Seen_complete               int64    `json:"seen_complete"`               //	integer	Time (Unix Epoch) when this torrent was last seen complete
+	Seq_dl                      bool     `json:"seq_dl"`                      //	bool	True if sequential download is enabled
+	Size                        int64    `json:"size"`                        //	integer	Total size (bytes) of files selected for download
+	State                       string   `json:"state"`                       //	string	Torrent state. See table here below for the possible values
+	Super_seeding               bool     `json:"super_seeding"`               //	bool	True if super seeding is enabled
+	Tags                        string   `json:"tags"`                        //	string	Comma-concatenated tag list of the torrent
+	Time_active                 int64    `json:"time_active"`                 //	integer	Total active time (seconds)
+	Total_size                  int64    `json:"total_size"`                  //	integer	Total size (bytes) of all file in this torrent (including unselected ones)
+	Tracker                     string   `json:"tracker"`                     //	string	The first tracker with working status. Returns empty string if no tracker is working.
+	Up_limit                    int64    `json:"up_limit"`                    //	integer	Torrent upload speed limit (bytes/s). -1 if ulimited.
+	Uploaded                    int64    `json:"uploaded"`                    //	integer	Amount of data uploaded
+	Uploaded_session            int64    `json:"uploaded_session"`            //	integer	Amount of data uploaded this session
+	Upspeed                     int64    `json:"upspeed"`                     //	integer	Torrent upload speed (bytes/s)
 }
 
 type apiPreferences struct {
@@ -346,6 +348,17 @@ func (qbtorrent *apiTorrentInfo) ToTorrent() *client.Torrent {
 		SizeTotal:          qbtorrent.Total_size,
 		Leechers:           qbtorrent.Num_incomplete,
 		Meta:               map[string]int64{},
+	}
+	if qbtorrent.Ratio_limit != nil && qbtorrent.Seeding_time_limit != nil && qbtorrent.Inactive_seeding_time_limit != nil &&
+		qbtorrent.Max_ratio != nil && qbtorrent.Max_seeding_time != nil && qbtorrent.Max_inactive_seeding_time != nil {
+		torrent.SeedingLimits = &client.SeedingLimits{
+			Ratio:                    *qbtorrent.Ratio_limit,
+			SeedingMinutes:           *qbtorrent.Seeding_time_limit,
+			InactiveMinutes:          *qbtorrent.Inactive_seeding_time_limit,
+			EffectiveRatio:           *qbtorrent.Max_ratio,
+			EffectiveSeedingMinutes:  *qbtorrent.Max_seeding_time,
+			EffectiveInactiveMinutes: *qbtorrent.Max_inactive_seeding_time,
+		}
 	}
 	torrent.Name, torrent.Meta = client.ParseMetaFromName(torrent.Name)
 	return torrent

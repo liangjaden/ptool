@@ -1,0 +1,16 @@
+[Unit]
+Description=ptool IYUU protected pending review
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+WorkingDirectory=/root
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+ExecStart=/usr/local/bin/ptool-iyuu-d6697d1f1759 iyuu xseed local --timeout 45 --pending-only --request-server no
+StandardOutput=append:/root/.config/ptool/iyuu-scheduled/recover.log
+StandardError=inherit
+TimeoutStartSec=infinity
+NoNewPrivileges=true

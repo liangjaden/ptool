@@ -293,6 +293,8 @@ func addedTorrentVerificationFixture() (*client.Torrent, *client.TorrentOption, 
 		Name: option.Name, Category: option.Category, Size: 5 * GiB, SizeTotal: 5 * GiB,
 		SizeCompleted: GiB, UploadedSpeedLimit: SafeUploadLimit,
 		Tags: append([]string(nil), option.Tags...), Meta: map[string]int64{},
+		SeedingLimits: &client.SeedingLimits{Ratio: -1, SeedingMinutes: -1, InactiveMinutes: -1,
+			EffectiveRatio: -1, EffectiveSeedingMinutes: -1, EffectiveInactiveMinutes: -1},
 	}
 	for key, value := range meta {
 		created.Meta[key] = value
@@ -302,18 +304,25 @@ func addedTorrentVerificationFixture() (*client.Torrent, *client.TorrentOption, 
 
 func TestVerifyAddedTorrentRequiresCompleteVisibleReservation(t *testing.T) {
 	for name, mutate := range map[string]func(*client.Torrent){
-		"size not yet visible":  func(t *client.Torrent) { t.Size = 0 },
-		"wrong selected size":   func(t *client.Torrent) { t.Size-- },
-		"total not yet visible": func(t *client.Torrent) { t.SizeTotal = 0 },
-		"wrong total size":      func(t *client.Torrent) { t.SizeTotal++ },
-		"negative completed":    func(t *client.Torrent) { t.SizeCompleted = -1 },
-		"completed past size":   func(t *client.Torrent) { t.SizeCompleted = t.Size + 1 },
-		"category missing":      func(t *client.Torrent) { t.Category = "" },
-		"category differs":      func(t *client.Torrent) { t.Category = "_brush" },
-		"metadata absent":       func(t *client.Torrent) { t.Meta = nil },
-		"unlimited upload":      func(t *client.Torrent) { t.UploadedSpeedLimit = 0 },
-		"negative upload limit": func(t *client.Torrent) { t.UploadedSpeedLimit = -1 },
-		"upload limit too high": func(t *client.Torrent) { t.UploadedSpeedLimit = SafeUploadLimit + 1 },
+		"size not yet visible":                  func(t *client.Torrent) { t.Size = 0 },
+		"wrong selected size":                   func(t *client.Torrent) { t.Size-- },
+		"total not yet visible":                 func(t *client.Torrent) { t.SizeTotal = 0 },
+		"wrong total size":                      func(t *client.Torrent) { t.SizeTotal++ },
+		"negative completed":                    func(t *client.Torrent) { t.SizeCompleted = -1 },
+		"completed past size":                   func(t *client.Torrent) { t.SizeCompleted = t.Size + 1 },
+		"category missing":                      func(t *client.Torrent) { t.Category = "" },
+		"category differs":                      func(t *client.Torrent) { t.Category = "_brush" },
+		"metadata absent":                       func(t *client.Torrent) { t.Meta = nil },
+		"unlimited upload":                      func(t *client.Torrent) { t.UploadedSpeedLimit = 0 },
+		"negative upload limit":                 func(t *client.Torrent) { t.UploadedSpeedLimit = -1 },
+		"upload limit too high":                 func(t *client.Torrent) { t.UploadedSpeedLimit = SafeUploadLimit + 1 },
+		"seeding limits unknown":                func(t *client.Torrent) { t.SeedingLimits = nil },
+		"ratio limit still active":              func(t *client.Torrent) { t.SeedingLimits.Ratio = 1 },
+		"seed time still active":                func(t *client.Torrent) { t.SeedingLimits.SeedingMinutes = 60 },
+		"inactive limit still active":           func(t *client.Torrent) { t.SeedingLimits.InactiveMinutes = 60 },
+		"effective ratio still active":          func(t *client.Torrent) { t.SeedingLimits.EffectiveRatio = 1 },
+		"effective seed time still active":      func(t *client.Torrent) { t.SeedingLimits.EffectiveSeedingMinutes = 60 },
+		"effective inactive limit still active": func(t *client.Torrent) { t.SeedingLimits.EffectiveInactiveMinutes = 60 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			created, option, meta := addedTorrentVerificationFixture()

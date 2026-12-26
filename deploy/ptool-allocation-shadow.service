@@ -1,0 +1,13 @@
+[Unit]
+Description=Observe ptool disk allocation and retention progress
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+StateDirectory=ptool-allocation-shadow
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ExecStart=/usr/bin/python3 -B /usr/local/lib/ptool-allocation-shadow/snapshot.py --config /root/.config/ptool/ptool.toml --output /var/lib/ptool-allocation-shadow
+TimeoutStartSec=90

@@ -1,0 +1,10 @@
+[Unit]
+Description=Conservative M-Team ordinary brush release
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -B /usr/local/lib/ptool-allocation-shadow/mteam_release.py --config /root/.config/ptool/ptool.toml --apply --max-bytes 68719476736 --retain-bytes 1099511627776 --audit-log /var/log/ptool/mteam-release.jsonl
+TimeoutStartSec=90

@@ -12,7 +12,7 @@ import (
 
 // initAssessmentTransport avoids AzureTLS's automatic pin discovery, which opens
 // a second TLS connection without the request's timeout or browser ClientHello.
-// Assessment sessions instead perform ordinary CA and hostname verification on
+// Direct site sessions instead perform ordinary CA and hostname verification on
 // the same connection used for the request. Proxy sessions retain AzureTLS's
 // original transport.
 func initAssessmentTransport(session *azuretls.Session) error {

@@ -228,7 +228,11 @@ ptool brush local mteam
 ```
 
 新增按账号启用的[公用新手考核流程](docs/assessment.md)，目前提供 [NicePT 适配器](docs/nicept-assessment.md)：`ptool assessment local nicept`。未启用的账号继续走原刷流；启用后必须全部考核通过且期限结束，才允许普通刷流处理新任务。
+
+[Piggo API 刷流](docs/piggo-migration.md)使用账号分享率预算，新增任务保留到网页 H&R 复核；不支持该站新手考核，不能套用普通刷流的自动删种说明。
 NicePT 适配器按全站 H&R 保留种子、读取站点考核进度，并在分享率和空间预算允许时补足计费下载目标。
+
+青蛙 `qingwa` / `qingwapt` 使用[传火蛙保号策略](docs/qingwa-retention.md)：启用 `brushQingwaProgress` 后，用 `qingwa-progress local qingwa --apply` 联合推进累计做种积分、计费下载、上传与分享率。以妙蛙花为终点，实际保号后补到5.9停刷，当前或预计分享率降至1.2再恢复；持续核对全账号预算，保留已有H&R、考核及保种保护。
 
 选种（选择新种子添加到 BT 客户端）规则：
 
@@ -328,7 +332,13 @@ ptool iyuu xseed <client>...
 
 iyuu xseed 子命令支持很多可选参数。运行 `ptool iyuu xseed -h` 查看所有可选参数使用说明。
 
-添加的辅种种子默认跳过客户端 hash 校验并立即开始做种。本程序会对客户端里目标种子和 IYUU 接口返回的候选辅种种子的文件列表进行比较（文件路径、大小），只有完全一致才会添加辅种种子。添加的辅种种子会打上 `_xseed` 标签。
+建议先执行 `ptool iyuu sites` 确认站点映射（公开列表可不配置令牌）。配置已绑定令牌后，用 `ptool iyuu xseed <client> --dry-run --include-sites <site> --tag <tag>` 预览。预览会向 IYUU 提交符合源筛选条件的 info_hash 并更新本地缓存，不下载候选种子、不写客户端。站点白名单只限制目标站；`--max-torrents` 不限制查询哈希数。候选数不代表校验成功数。
+
+正式添加时先核对文件清单、源状态和目标哈希，再暂停添加。默认强制读盘校验，只有观察到完整校验通过才允许自动恢复。`--add-paused` 可要求保持暂停。无法确认的任务保持暂停并标记 `_xseed_pending`，可用 `--check` 复查。共享文件仍受保留约束。
+
+可选的 `--trust-matching-pieces` 信任已完成且正在做种的源。源种导出的 v1 分片长度、全部分片哈希、文件顺序、路径和大小与目标完全一致时，新任务免重复读盘。该选项无法发现源任务完成后发生的静默损坏。无法证明分片相同时仍走完整校验；缺失、忽略或不完整的文件不会放行。
+
+`--new-only` 跳过已有任务，只新增私有种。`--include-brush` 将已完成的 `_brush` 资源纳入候选。`--smallest-first` 优先小文件。指定 `--check-wait 20m` 可延长校验轮询，等待完整校验时释放共享锁，重新取得锁后复查再恢复。预览后用 `--request-server no` 可仅使用已有候选缓存。
 
 ## 自动辅种 (reseed)
 

@@ -52,6 +52,22 @@ type StatDb struct {
 	sqldb        *gorm.DB
 }
 
+// AppendTorrentStats writes deletion records without replaying the history used by reports.
+func AppendTorrentStats(path string, ts, event int64, rows []*TorrentStat) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, constants.PERM)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(f)
+	for _, row := range rows {
+		if err := enc.Encode(Stat{Ts: ts, Event: event, Data: row}); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	return f.Close()
+}
+
 func (db *StatDb) AddTorrentStats(ts int64, event int64, torrentStats []*TorrentStat) {
 	db.mu.Lock()
 	defer db.mu.Unlock()

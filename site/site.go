@@ -2,6 +2,8 @@ package site
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -21,7 +23,6 @@ import (
 	"github.com/sagan/ptool/constants"
 	"github.com/sagan/ptool/jinja"
 	"github.com/sagan/ptool/util"
-	"github.com/sagan/ptool/util/crypto"
 	"github.com/sagan/ptool/util/impersonateutil"
 )
 
@@ -42,8 +43,10 @@ type Torrent struct {
 	Leechers           int64
 	Snatched           int64
 	HasHnR             bool     // true if has any type of HR
+	PolicyUnknown      bool     // promotion, fee and H&R fields are unavailable
 	IsActive           bool     // true if torrent is or had ever been downloaded / seeding
 	IsCurrentActive    bool     // true if torrent is currently downloading / seeding. If true, so will be IsActive
+	ActivityState      string   // explicit site state: seeding/leeching/downloading/uploading/inactivity; empty if unknown or conflicting
 	Paid               bool     // "付费"种子: (第一次)下载或汇报种子时扣除魔力/积分
 	Bought             bool     // 适用于付费种子：已购买
 	Neutral            bool     // 中性种子：不计算上传、下载、做种魔力
@@ -100,6 +103,8 @@ var (
 var (
 	registryMap  = map[string]*RegInfo{}
 	sites        = map[string]Site{}
+	siteConfigs  = map[string][32]byte{}
+	sitesMu      sync.Mutex
 	siteSessions = map[string]*azuretls.Session{}
 	mu           sync.Mutex
 )
@@ -204,16 +209,41 @@ func SiteExists(name string) bool {
 }
 
 func CreateSite(name string) (Site, error) {
-	if sites[name] != nil {
-		return sites[name], nil
-	}
 	siteConfig := config.GetSiteConfig(name)
 	if siteConfig == nil {
 		return nil, fmt.Errorf("site %s not found", name)
 	}
-	siteInstance, err := CreateSiteInternal(name, siteConfig, config.Get())
+	return createSiteCached(name, siteConfig, config.Get())
+}
+
+// Reuse successful instances only while their configuration is unchanged.
+// In-memory credential/settings updates invalidate the entry on the next call.
+// Config files are loaded once by config.Get; external edits require a restart.
+// Purge clears fetched site data, not this configuration/instance cache.
+func createSiteCached(name string, siteConfig *config.SiteConfigStruct, globalConfig *config.ConfigStruct) (Site, error) {
+	defaults := *globalConfig
+	defaults.Sites, defaults.SitesEnabled = nil, nil
+	defaults.Clients, defaults.ClientsEnabled = nil, nil
+	defaults.Cookieclouds, defaults.Groups, defaults.Aliases = nil, nil, nil
+	data, err := json.Marshal([]any{siteConfig, defaults, config.Timeout, config.Proxy, config.Insecure})
 	if err != nil {
+		return nil, fmt.Errorf("cannot fingerprint site configuration")
+	}
+	fingerprint := sha256.Sum256(data)
+	sitesMu.Lock()
+	defer sitesMu.Unlock()
+	if cached := sites[name]; cached != nil && siteConfigs[name] == fingerprint {
+		return cached, nil
+	}
+	delete(sites, name)
+	delete(siteConfigs, name)
+	siteInstance, err := CreateSiteInternal(name, siteConfig, globalConfig)
+	if err == nil && siteInstance == nil {
+		return nil, fmt.Errorf("site constructor returned no instance")
+	}
+	if err == nil {
 		sites[name] = siteInstance
+		siteConfigs[name] = fingerprint
 	}
 	return siteInstance, err
 }
@@ -268,6 +298,7 @@ func PrintTorrents(output io.Writer, torrents []*Torrent, filter string, now int
 		} else if torrent.DownloadMultiplier == 0 && torrent.UploadMultiplier == 0 {
 			freeStr += "Z"
 		}
+		if torrent.PolicyUnknown { freeStr = "?" }
 		name := torrent.Name
 		process := "-"
 		if torrent.IsActive {
@@ -438,25 +469,38 @@ func CreateSiteHttpClient(siteConfig *config.SiteConfigStruct, globalConfig *con
 	if proxy == constants.NONE {
 		proxy = ""
 	}
-	sep := "\n"
-	specs := fmt.Sprint(ja3, sep, h2fingerprint, sep, proxy, sep, insecure, sep, timeout)
-	log.Tracef("Create site %s http client with specs %s", siteConfig.GetName(), specs)
-	hash := crypto.Md5String(specs)
-	if siteConfig.UsesAssessment() {
-		// Assessment retries may clear idle connections. Keep that connection pool
-		// separate from ordinary sites and from other assessment identities.
-		authority := siteConfig.Url
-		if siteURL, err := url.Parse(siteConfig.Url); err == nil {
-			authority = strings.ToLower(siteURL.Host)
-		}
-		hash = crypto.Md5String(fmt.Sprintf("%s\nassessment\n%q\n%q", specs, siteConfig.GetName(), authority))
+	maxRedirects := config.DEFAULT_SITE_MAX_REDIRECTS
+	if siteConfig.MaxRedirects != 0 {
+		maxRedirects = siteConfig.MaxRedirects
 	}
+	// Cookie jars, retries and connection pools must not cross account/site
+	// boundaries. Credential rotation and redirect-policy changes get a fresh
+	// session; URL paths do not affect the transport identity.
+	authority := siteConfig.Url
+	if siteURL, err := url.Parse(siteConfig.Url); err == nil {
+		authority = strings.ToLower(siteURL.Scheme + "://" + siteURL.Host)
+	}
+	specs, err := json.Marshal([]any{ja3, h2fingerprint, proxy, insecure, timeout, maxRedirects,
+		siteConfig.GetName(), authority, siteConfig.UsesAssessment(), siteConfig.Cookie, siteConfig.Passkey,
+		siteConfig.UserAgent, globalConfig.SiteUserAgent, httpHeaders})
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot fingerprint site transport configuration")
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(specs))
+	log.Tracef("Create site http client: timeout=%ds, redirects=%d, proxy=%t, verifiedTLS=%t",
+		timeout, maxRedirects, proxy != "", !insecure)
 	mu.Lock()
 	defer mu.Unlock()
 	if siteSessions[hash] != nil {
 		return siteSessions[hash], httpHeaders, nil
 	}
 	session := azuretls.NewSession()
+	created := false
+	defer func() {
+		if !created {
+			session.Close()
+		}
+	}()
 	session.SetTimeout(time.Duration(timeout) * time.Second)
 	navigator := azuretls.Chrome
 	if impersonateProfile != nil {
@@ -474,23 +518,21 @@ func CreateSiteHttpClient(siteConfig *config.SiteConfigStruct, globalConfig *con
 	}
 	if proxy != "" {
 		if err := session.SetProxy(proxy); err != nil {
-			return nil, nil, fmt.Errorf("failed to set proxy: %w", err)
+			// The dependency error may echo proxy userinfo or the original URL.
+			return nil, nil, fmt.Errorf("failed to set site proxy")
 		}
 	}
 	if insecure {
 		session.InsecureSkipVerify = true
 	}
-	maxRedirects := config.DEFAULT_SITE_MAX_REDIRECTS
-	if siteConfig.MaxRedirects != 0 {
-		maxRedirects = siteConfig.MaxRedirects
-	}
 	session.MaxRedirects = uint(maxRedirects)
-	if siteConfig.UsesAssessment() && proxy == "" {
+	if proxy == "" {
 		if err := initAssessmentTransport(session); err != nil {
-			return nil, nil, fmt.Errorf("failed to initialize assessment transport: %w", err)
+			return nil, nil, fmt.Errorf("failed to initialize bounded site transport: %w", err)
 		}
 	}
 	siteSessions[hash] = session
+	created = true
 	return session, httpHeaders, nil
 }
 
@@ -513,7 +555,8 @@ func DownloadTorrentByUrl(siteInstance Site, httpClient *azuretls.Session, torre
 	}
 	mimeType, _, _ := mime.ParseMediaType(header.Get("content-type"))
 	if mimeType != "" && mimeType != "application/octet-stream" && mimeType != "application/x-bittorrent" {
-		return nil, "", fmt.Errorf("server return invalid content-type: %s", mimeType)
+		if e:=MetadataPageError(siteInstance.GetName(),res.Url,res.Body);e!=nil{return nil,"",e}
+        return nil, "", fmt.Errorf("server return invalid content-type: %s", mimeType)
 	}
 	filename := util.ExtractFilenameFromHttpHeader(header)
 	filenamePrefix := siteInstance.GetName()
@@ -618,7 +661,7 @@ func UploadTorrent(siteInstance Site, httpClient *azuretls.Session, uploadUrl st
 		payload.Set(key, value)
 	}
 
-	log.Debugf("Publish torrent payload: %v", payload)
+	log.Debugf("Publish torrent payload: %d fields (values redacted)", len(payload))
 	if keys := siteInstance.GetSiteConfig().UploadTorrentPayloadRequiredKeys; keys != "" && keys != constants.NONE {
 		for _, key := range util.SplitCsv(keys) {
 			if payload.Get(key) == "" {
@@ -660,7 +703,7 @@ func UploadTorrent(siteInstance Site, httpClient *azuretls.Session, uploadUrl st
 			if err != nil {
 				return nil, fmt.Errorf("failed to upload image %q: %w", image, err)
 			}
-			log.Debugf("uploaded image %q: url=%s", image, imageUrl)
+			log.Debugf("uploaded image: url=%s", util.RedactURL(imageUrl))
 			for key := range payload {
 				value := payload.Get(key)
 				newvalue := strings.ReplaceAll(value, imgPlaceholderPrefix+image, imageUrl)
@@ -693,6 +736,8 @@ func Exit() {
 
 // Purge site cache
 func Purge(sitename string) {
+	sitesMu.Lock()
+	defer sitesMu.Unlock()
 	if sitename == "" {
 		for _, siteInstance := range sites {
 			siteInstance.PurgeCache()

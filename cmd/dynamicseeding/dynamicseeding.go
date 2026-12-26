@@ -22,11 +22,11 @@ import (
 	"github.com/sagan/ptool/client"
 	"github.com/sagan/ptool/client/transmission"
 	"github.com/sagan/ptool/cmd"
+	"github.com/sagan/ptool/cmd/brush"
+	"github.com/sagan/ptool/cmd/common"
 	"github.com/sagan/ptool/config"
 	"github.com/sagan/ptool/constants"
 	"github.com/sagan/ptool/site"
-	"github.com/sagan/ptool/util"
-	"github.com/sagan/ptool/util/torrentutil"
 )
 
 const IGNORE_FILE_SIZE = 100
@@ -57,15 +57,18 @@ func dynamicseeding(cmd *cobra.Command, args []string) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to create client: %w", err)
 	}
+	siteInstance, err := site.CreateSite(sitename)
+	if err != nil {
+		return fmt.Errorf("failed to create site: %w", err)
+	}
+	if ready, reason := brush.AssessmentReadyForGrowth(siteInstance); !ready {
+		return fmt.Errorf("dynamic seeding held by assessment gate: %s", reason)
+	}
 	lock, err := config.LockConfigDirFile(fmt.Sprintf(config.CLIENT_LOCK_FILE, clientName))
 	if err != nil {
 		return err
 	}
 	defer lock.Unlock()
-	siteInstance, err := site.CreateSite(sitename)
-	if err != nil {
-		return fmt.Errorf("failed to create site: %w", err)
-	}
 	ignoreFile, err := os.OpenFile(filepath.Join(config.ConfigDir,
 		fmt.Sprintf("dynamic-seeding-%s.ignore.txt", sitename)),
 		os.O_CREATE|os.O_RDWR, constants.PERM)
@@ -81,7 +84,9 @@ func dynamicseeding(cmd *cobra.Command, args []string) (err error) {
 	}
 	// A workaround for transmission performance boost. tr can get all infos in batch
 	if trClient, ok := clientInstance.(*transmission.Client); ok {
-		trClient.Sync(true)
+		if err := trClient.Sync(true); err != nil {
+			return fmt.Errorf("sync client: %w", err)
+		}
 	}
 	result, err := doDynamicSeeding(clientInstance, siteInstance, ignores)
 	if err != nil {
@@ -92,80 +97,42 @@ func dynamicseeding(cmd *cobra.Command, args []string) (err error) {
 		log.Warnf("Dry-run. Exit")
 		return nil
 	}
-	errorCnt := int64(0)
-	// add
-	addedSize := int64(0)
-	tags := result.AddTorrentsOption.Tags
-	for len(result.AddTorrents) > 0 {
-		torrent := result.AddTorrents[0].Id
-		if torrent == "" {
-			torrent = result.AddTorrents[0].DownloadUrl
-		}
-		if contents, _, _, err := siteInstance.DownloadTorrent(torrent); err != nil {
-			log.Errorf("Failed to download site torrent %s", torrent)
-			errorCnt++
-		} else if tinfo, err := torrentutil.ParseTorrent(contents); err != nil {
-			log.Errorf("Failed to download site torrent %s: is not a valid torrent: %v", torrent, err)
-			errorCnt++
-		} else {
-			var _tags []string
-			_tags = append(_tags, tags...)
-			if tinfo.IsPrivate() {
-				_tags = append(_tags, config.PRIVATE_TAG)
-			} else {
-				_tags = append(_tags, config.PUBLIC_TAG)
-			}
-			result.AddTorrentsOption.Name = result.AddTorrents[0].Name
-			result.AddTorrentsOption.Tags = _tags
-			meta := map[string]int64{}
-			if result.AddTorrents[0].Id != "" {
-				if id := util.ParseInt(result.AddTorrents[0].ID()); id != 0 {
-					meta["id"] = id
-				}
-			}
-			if err := clientInstance.AddTorrent(contents, result.AddTorrentsOption, meta); err != nil {
-				log.Errorf("Failed to add site torrent %s to client: %v", torrent, err)
-				errorCnt++
-			} else {
-				addedSize += result.AddTorrents[0].Size
-			}
-		}
-		result.AddTorrents = result.AddTorrents[1:]
+	maxParallel := int(siteInstance.GetSiteConfig().DynamicSeedingMaxDownloadingTorrents)
+	if maxParallel <= 0 {
+		maxParallel = DEFAULT_MAX_PARALLEL_DOWNLOAD
 	}
-	// delete
-	deleteSize := int64(0)
-	var deleteInfoHashes []string
-	var deleteIds []string
-	log.Infof("Delete torrents:")
-	for len(result.DeleteTorrents) > 0 {
-		if deleteSize >= addedSize+result.OverflowSpace {
-			break
+	execution, executionErr := common.ExecuteSeeding(cmd.Context(), clientInstance, siteInstance, common.SeedingPlan{
+		Category:              result.AddTorrentsOption.Category,
+		SourceTag:             client.GenerateTorrentTagFromSite(sitename),
+		Quota:                 result.Size,
+		MinSize:               siteInstance.GetSiteConfig().DynamicSeedingTorrentMinSizeValue,
+		MaxSize:               siteInstance.GetSiteConfig().DynamicSeedingTorrentMaxSizeValue,
+		MaxUnfinished:         maxParallel,
+		Candidates:            result.AddTorrents,
+		Reclaim:               result.DeleteTorrents,
+		Option:                result.AddTorrentsOption,
+		RecordOriginalSeeders: false,
+		MinPromotionSeconds:   MIN_FREE_REMAINING_TIME,
+		CanReclaim: func(current *client.Torrent, candidate *site.Torrent, now int64) bool {
+			return canReclaimDynamicTorrent(current, candidate, now, siteInstance.GetSiteConfig())
+		},
+	})
+	// Persist only deletions confirmed by a fresh client snapshot, including
+	// successful deletions made before a later execution failure.
+	if len(execution.DeletedIDs) > 0 {
+		ignores = append(ignores, execution.DeletedIDs...)
+		if len(ignores) > IGNORE_FILE_SIZE {
+			ignores = ignores[len(ignores)-IGNORE_FILE_SIZE:]
 		}
-		deleteSize += result.DeleteTorrents[0].Size
-		if result.DeleteTorrents[0].Meta["id"] > 0 {
-			deleteIds = append(deleteIds, fmt.Sprint(result.DeleteTorrents[0].Meta["id"]))
+		if err := ignoreFile.Truncate(0); err != nil {
+			return fmt.Errorf("save ignore file (execution: %v): %w", executionErr, err)
 		}
-		deleteInfoHashes = append(deleteInfoHashes, result.DeleteTorrents[0].InfoHash)
-		log.Infof("Torrent %s (%s)", result.DeleteTorrents[0].Name, result.DeleteTorrents[0].InfoHash)
-		result.DeleteTorrents = result.DeleteTorrents[1:]
-	}
-	if len(deleteInfoHashes) > 0 {
-		err := client.DeleteTorrentsAuto(clientInstance, deleteInfoHashes)
-		log.Infof("Delete torrents result: %v", err)
-		if err != nil {
-			errorCnt++
-		} else if len(deleteIds) > 0 {
-			ignores = append(ignores, deleteIds...)
-			if len(ignores) > IGNORE_FILE_SIZE {
-				ignores = ignores[len(ignores)-IGNORE_FILE_SIZE:]
-			}
-			ignoreFile.Truncate(0)
-			ignoreFile.Seek(0, 0)
-			ignoreFile.WriteString(strings.Join(ignores, "\n"))
+		if _, err := ignoreFile.Seek(0, 0); err != nil {
+			return fmt.Errorf("save ignore file (execution: %v): %w", executionErr, err)
+		}
+		if _, err := ignoreFile.WriteString(strings.Join(ignores, "\n")); err != nil {
+			return fmt.Errorf("save ignore file (execution: %v): %w", executionErr, err)
 		}
 	}
-	if errorCnt > 0 {
-		return fmt.Errorf("%d errors", errorCnt)
-	}
-	return nil
+	return executionErr
 }

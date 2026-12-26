@@ -1,0 +1,127 @@
+import datetime as dt
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+
+spec=importlib.util.spec_from_file_location("iyuu",pathlib.Path(__file__).with_name("iyuu-schedule.py"))
+iyuu=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(iyuu)
+
+class Schedule(unittest.TestCase):
+    def test_schedule(self):
+        now=dt.datetime(2026,12,23,4,20)
+        self.assertEqual(iyuu.plan({},now,True),"wait")
+        self.assertEqual(iyuu.plan({},now.replace(minute=19),False),"review")
+        self.assertEqual(iyuu.plan({},now,False),"full")
+        state={"full":"2026-12-20"}
+        self.assertEqual(iyuu.plan(state,now,False),"delta")
+        self.assertEqual(iyuu.plan(state,now+dt.timedelta(days=4),False),"full")
+        state["attempt"]="2026-12-23"
+        self.assertEqual(iyuu.plan(state,now,False),"review")
+
+    def test_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iyuu.DIR=pathlib.Path(tmp)
+            db=iyuu.store()
+            now=dt.datetime.now()
+            task=dict(hash="abc",tags="site:hh, _xseed",state="stalledUP",added_on=now.timestamp(),uploaded=12,downloaded=0,size=512,tracker="ok")
+            for up in [12,12,23]:
+                task["uploaded"]=up
+                iyuu.summarize([task],now,db)
+            self.assertEqual(db.execute("select added,up from daily").fetchone(),(1,23))
+            task["uploaded"]=28
+            task["downloaded"]=1
+            self.assertEqual(iyuu.summarize([task],now+dt.timedelta(days=1),db)["alerts"],1)
+            self.assertEqual(db.execute("select added,up,down from daily order by day desc").fetchone(),(0,5,1))
+            db.close()
+
+class RetryPlan(unittest.TestCase):
+    def test_cache_only(self):
+        now=dt.datetime(2026,12,24,10,0)
+        start=int(now.timestamp())
+        backlog=iyuu.retry_state([f"Backlog zmpt remaining=20 deferred=3 reason=timeout until={start+900}\n"],start)
+        state=dict(attempt=str(now.date()),**backlog)
+        self.assertEqual(iyuu.plan(state,now,False),"review")
+        self.assertEqual(iyuu.plan(state,now+dt.timedelta(minutes=30),False),"cache")
+        self.assertEqual(iyuu.plan(state,now+dt.timedelta(minutes=30),True),"wait")
+        self.assertEqual(iyuu.retry_state([],start)["retry_at"],0)
+        self.assertEqual(iyuu.retry_state(["Backlog hh remaining=1 deferred=1 reason= until=8000"],100)["retry_at"],8000)
+
+    def test_resume_only_reads_cache_and_holds_auth(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import json
+        with tempfile.TemporaryDirectory() as tmp, patch.object(iyuu,"DIR",pathlib.Path(tmp)), patch.object(iyuu,"live",return_value=False), patch.object(iyuu,"rows",return_value=[]), patch.object(iyuu,"INITIAL",pathlib.Path(tmp)/"absent"):
+            db=iyuu.store()
+            today=str(dt.date.today())
+            iyuu.write("schedule.json",json.dumps(dict(attempt=today,retry_at=1,holds=["existing"])))
+            iyuu.write(today+"-apply.log","AuthHold cleared\n")
+            def run(args,stdout,stderr):
+                self.assertEqual(args[args.index("--request-server")+1],"no")
+                self.assertEqual(args[args.index("--exclude-sites")+1],"existing")
+                self.assertNotIn("--scan",args)
+                stdout.write("AuthHold newlyexpired\nBacklog hh remaining=32 deferred=3 reason=timeout until=900\nQueueComplete\n")
+                return SimpleNamespace(returncode=0)
+            with patch.object(iyuu.subprocess,"run",side_effect=run) as call:
+                iyuu.cycle(db)
+                call.assert_called_once()
+            state=iyuu.load("schedule.json")
+            self.assertEqual(state["holds"],["existing","newlyexpired"])
+            self.assertEqual(state["backlog"]["hh"]["remaining"],32)
+            self.assertGreater(state["retry_at"],0)
+            db.close()
+
+    def test_inventory_failure_preserves_progress(self):
+        old={"zmpt":{"until":50,"remaining":42}}
+        for lines,code,next_due in [(["InventoryUnavailable"],1,700),([],0,0),(["BatchHold hh"],1,0)]:
+            state={"backlog":old.copy()}
+            self.assertFalse(iyuu.finish_apply(state,lines,code,[],10,100))
+            self.assertEqual(state["backlog"],old)
+            self.assertEqual(state["retry_at"],next_due)
+
+    def test_site_due_merge(self):
+        state={"backlog":{"zmpt":{"until":5},"hh":{"until":1000}}}
+        sites=iyuu.due_sites(state,10)
+        self.assertEqual(sites,["zmpt"])
+        self.assertTrue(iyuu.finish_apply(state,["QueueComplete"],0,sites,10,100))
+        self.assertEqual(state["backlog"],{"hh":{"until":1000}})
+        self.assertEqual(state["retry_at"],1000)
+
+    def test_transient_client_timeout(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import sys
+        errors=SimpleNamespace(Timeout=TimeoutError,ConnectionError=ConnectionError)
+        with patch.dict(sys.modules,{"requests":errors}),patch.object(iyuu,"read_rows",side_effect=[TimeoutError(),[1]]),patch.object(iyuu.time,"sleep"):
+            self.assertEqual(iyuu.rows(),[1])
+
+    def test_isolation_and_deferred_full(self):
+        state={}
+        lines=["Isolated qingwa lane=fast","FullDeferred zmpt","ApplyFailed mteam stage=source-read","QueueComplete"]
+        self.assertTrue(iyuu.finish_apply(state,lines,0,[],10,100))
+        self.assertEqual(state["review_due"],700)
+        self.assertEqual(set(state["backlog"]),{"zmpt","mteam"})
+        self.assertEqual(state["retry_at"],1900)
+
+    def test_tracker_monitor_forgets_recovered(self):
+        from unittest.mock import patch,Mock
+        with tempfile.TemporaryDirectory() as tmp, patch.object(iyuu,"DIR",pathlib.Path(tmp)):
+            q=Mock()
+            q.get.return_value.json.return_value=[dict(url="https://example.invalid",status=3)]
+            items=[dict(state="stalledUP",hash=str(i),tracker="") for i in range(8)]
+            iyuu.check_trackers(q,"local/",items)
+            self.assertEqual(q.get.call_count,4)
+            self.assertEqual(iyuu.load("tracker.json")["0"]["status"],"updating")
+            items[0]["tracker"]="active"
+            iyuu.check_trackers(q,"local/",items)
+            self.assertNotIn("0",iyuu.load("tracker.json"))
+
+    def test_observation_recovery_excludes_unknown_writes(self):
+        for stage in ("observe","submit","resume"):
+            state={"backlog":{"qingwa":{"until":100}}}
+            lines=[f"BatchHold qingwa stage={stage} lane=full","Error: xseed verification is unknown; keep it paused: context deadline exceeded"]
+            self.assertFalse(iyuu.finish_apply(state,lines,1,[],10,100))
+            self.assertEqual(bool(state.get("verify_pause")),stage=="observe")
+            self.assertEqual(state["retry_at"],700 if stage=="observe" else 0)
+            self.assertIn("qingwa",state["backlog"])

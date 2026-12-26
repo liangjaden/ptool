@@ -30,6 +30,7 @@ var (
 	assessmentTimeRE                 = regexp.MustCompile(`考核时间\s*[：:]\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s*(?:~|～|至)\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})`)
 	assessmentIndexRE                = regexp.MustCompile(`考核指标\s*\d+\s*[：:]`)
 	assessmentMetricRE               = regexp.MustCompile(`考核指标\s*\d+\s*[：:]\s*(上传增量|下载增量|平均做种时间|魔力增量)\s*[,，]\s*要求\s*[：:]\s*(.+?)\s*[,，]\s*当前\s*[：:]\s*(.+?)\s*[,，]\s*结果\s*[：:]\s*(未通过|通过)`)
+	ubitsAssessmentMetricRE          = regexp.MustCompile(`考核指标\s*\d+\s*[：:]\s*(上传增量|做种积分增量)\s*[,，]\s*要求\s*[：:]\s*(.+?)\s*[,，]\s*当前\s*[：:]\s*(.+?)\s*[,，]\s*结果\s*[：:]\s*(未通过|通过)`)
 	assessmentNumberRE               = regexp.MustCompile(`^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?$`)
 	assessmentHoursRE                = regexp.MustCompile(`(?i)^([0-9][0-9,.]*)\s*(?:hours?|h|小时)$`)
 	assessmentBonusRE                = regexp.MustCompile(`你当前每小时能获取\s*([0-9][0-9,.]*)\s*个魔力值`)
@@ -51,9 +52,8 @@ var (
 	_ site.AssessmentTrackerMatcher        = (*Site)(nil)
 )
 
-// NexusPHP installations have different assessment banners and rules. The
-// implemented parser and policy are registered only for NicePT, even when a
-// different NexusPHP account explicitly opts into assessment mode.
+// NexusPHP installations have different assessment banners and rules. Only
+// sites with an explicit adapter are accepted in assessment mode.
 func (npclient *Site) supportsNicePTAssessment() bool {
 	if npclient == nil || npclient.SiteConfig == nil {
 		return false
@@ -66,33 +66,101 @@ func (npclient *Site) supportsNicePTAssessment() bool {
 	return err == nil && isNicePTDomain(parsed.Hostname())
 }
 
+func (npclient *Site) assessmentSiteKind() string {
+	if npclient == nil || npclient.SiteConfig == nil {
+		return ""
+	}
+	name := strings.ToLower(npclient.Name + " " + npclient.SiteConfig.Name + " " + npclient.SiteConfig.Type)
+	parsed, _ := url.Parse(npclient.SiteConfig.Url)
+	domain := ""
+	if parsed != nil {
+		domain = strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	}
+	switch {
+	case domain == "audiences.me":
+		return "audiences"
+	case strings.Contains(name, "ubits") || strings.Contains(name, " ub ") || domain == "ubits.club" || strings.HasSuffix(domain, ".ubits.club"):
+		return "ubits"
+	case strings.Contains(name, "hdhome") || domain == "hdhome.org" || strings.HasSuffix(domain, ".hdhome.org"):
+		return "hdhome"
+	case npclient.supportsNicePTAssessment():
+		return "nicept"
+	default:
+		return ""
+	}
+}
+
+func (npclient *Site) supportsAssessment() bool { return npclient.assessmentSiteKind() != "" }
+
 func isNicePTDomain(domain string) bool {
 	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
 	return domain == "nicept.net" || strings.HasSuffix(domain, ".nicept.net")
 }
 
 func (npclient *Site) GetAssessmentPolicy() (site.AssessmentPolicy, error) {
-	if !npclient.supportsNicePTAssessment() {
+	switch npclient.assessmentSiteKind() {
+	case "audiences":
+		return site.AssessmentPolicy{MinTorrentSize: 512 << 20, MaxTorrentSize: 80 << 30, FreePoolSize: 2151 << 30, MaxDiskSize: 2151 << 30, MaxTorrents: 500, MaxDownloading: 4, MaxOpenHR: 6, RequiresHnR: true, MinRatio: 1.2, UploadLimit: 12000000, LocalHRSeedSeconds: 48 * 3600, LocalHRRatio: 1, MinPromotionSeconds: 12 * 3600, DeadlineBufferSeconds: 24 * 3600}, nil
+	case "ubits":
+		return site.AssessmentPolicy{
+			MinTorrentSize: 512 << 20, MaxTorrentSize: 32 << 30,
+			FreePoolSize: 4 << 40, MaxDiskSize: 4 << 40,
+			// UBits has no account ratio floor for this assessment. Keep only
+			// a tiny projected-ratio guard against zero-upload candidates.
+			MaxTorrents: 480, MaxDownloading: 8, MaxOpenHR: 0, MinRatio: 0.01,
+			UploadLimit: 12000000, MinPromotionSeconds: 6 * 3600,
+			DeadlineBufferSeconds: 24 * 3600, RequiresHnR: false,
+		}, nil
+	case "hdhome":
+		return site.AssessmentPolicy{
+			MinTorrentSize: 512 << 20, MaxTorrentSize: 20 << 30,
+			FreePoolSize: 3 << 40, MaxDiskSize: 3 << 40,
+			MaxTorrents: 300, MaxDownloading: 8, MaxOpenHR: 0, MinRatio: 10, // projected share ratio guard, separate from seeding rate
+			UploadLimit: 12000000, MinPromotionSeconds: 6 * 3600,
+			DeadlineBufferSeconds: 24 * 3600, RequiresHnR: false,
+		}, nil
+	case "nicept":
+		return site.AssessmentPolicy{
+			MinTorrentSize: 600 << 20, MaxTorrentSize: 10 << 30,
+			FreePoolSize: 100 << 30, MaxDiskSize: 320 << 30,
+			MaxTorrents: 80, MaxDownloading: 2, MaxOpenHR: 16, MinRatio: 1.2,
+			UploadLimit: 12000000, LocalHRSeedSeconds: 100 * 3600, LocalHRRatio: 2.1,
+			MinPromotionSeconds: 24 * 3600, DeadlineBufferSeconds: 24 * 3600, RequiresHnR: true,
+		}, nil
+	default:
 		return site.AssessmentPolicy{}, site.ErrAssessmentUnsupported
 	}
-	return site.AssessmentPolicy{
-		MinTorrentSize: 600 << 20, MaxTorrentSize: 10 << 30,
-		FreePoolSize: 100 << 30, MaxDiskSize: 320 << 30,
-		MaxTorrents: 80, MaxDownloading: 2, MaxOpenHR: 16, MinRatio: 1.2,
-		UploadLimit: 12000000, LocalHRSeedSeconds: 100 * 3600, LocalHRRatio: 2.1,
-		MinPromotionSeconds: 24 * 3600, DeadlineBufferSeconds: 24 * 3600, RequiresHnR: true,
-	}, nil
 }
 
 func (npclient *Site) MatchesAssessmentTracker(trackerDomain, trackerBaseDomain string) bool {
-	return npclient.supportsNicePTAssessment() && (isNicePTDomain(trackerDomain) || isNicePTDomain(trackerBaseDomain))
+	kind := npclient.assessmentSiteKind()
+	match := func(domain string) bool {
+		domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+		switch kind {
+		case "audiences":
+			return domain == "t.audiences.me" || domain == "tracker.cinefiles.info" || domain == "audiences.me" || domain == "cinefiles.info"
+		case "nicept":
+			return isNicePTDomain(domain)
+		case "ubits":
+			return domain == "ubits.club" || strings.HasSuffix(domain, ".ubits.club")
+		case "hdhome":
+			return domain == "hdhome.org" || strings.HasSuffix(domain, ".hdhome.org")
+		default:
+			return false
+		}
+	}
+	return match(trackerDomain) || match(trackerBaseDomain)
 }
 
 // GetAssessmentCandidates scans NicePT's latest list and newest free pages.
 // Generic NexusPHP batch paging normally starts at the oldest page, so this
 // adapter supplies explicit page numbers instead of following its markers.
 func (npclient *Site) GetAssessmentCandidates(pages int) ([]*site.Torrent, error) {
-	if !npclient.supportsNicePTAssessment() {
+	if npclient.assessmentSiteKind() == "audiences" {
+		return npclient.audiencesCandidates(pages)
+	}
+
+	if !npclient.supportsAssessment() {
 		return nil, site.ErrAssessmentUnsupported
 	}
 	if pages < 1 || pages > 10 {
@@ -133,7 +201,12 @@ func (npclient *Site) SetAssessmentMetadataTimeout(timeout time.Duration) error 
 // GetAssessmentState parses both admission checks from the same freshly fetched
 // homepage. Nothing is cached or returned if either check cannot be parsed.
 func (npclient *Site) GetAssessmentState() (*site.Assessment, *site.AssessmentHnR, error) {
-	if !npclient.supportsNicePTAssessment() {
+	if npclient.assessmentSiteKind() == "audiences" {
+		a, h, _, e := npclient.AudiencesSnapshot()
+		return a, h, e
+	}
+
+	if !npclient.supportsAssessment() {
 		return nil, nil, site.ErrAssessmentUnsupported
 	}
 	doc, err := npclient.getAssessmentPage("index.php")
@@ -141,28 +214,40 @@ func (npclient *Site) GetAssessmentState() (*site.Assessment, *site.AssessmentHn
 		return nil, nil, err
 	}
 	now := util.Now()
-	assessment, err := parseAssessment(doc, npclient.Location, now)
+	assessment, err := npclient.assessmentFromPageForSite(doc, now)
 	if err != nil {
 		return nil, nil, fmt.Errorf("assessment progress unavailable: %w", err)
 	}
-	hnr, err := parseAssessmentHnR(doc, now)
-	if err != nil {
-		return nil, nil, fmt.Errorf("site H&R status unavailable: %w", err)
+	var hnr *site.AssessmentHnR
+	policy, policyErr := npclient.GetAssessmentPolicy()
+	if policyErr != nil {
+		return nil, nil, policyErr
+	}
+	if policy.RequiresHnR {
+		hnr, err = parseAssessmentHnR(doc, now)
+		if err != nil {
+			return nil, nil, fmt.Errorf("site H&R status unavailable: %w", err)
+		}
 	}
 	return assessment, hnr, nil
 }
 
-// GetAssessment reads the site's own assessment banner without fetching torrents
-// or substituting client-side estimates for the reported progress.
+// GetAssessment reads the current banner or a verified official terminal
+// notification, without substituting client-side estimates for site progress.
 func (npclient *Site) GetAssessment() (*site.Assessment, error) {
-	if !npclient.supportsNicePTAssessment() {
+	if npclient.assessmentSiteKind() == "audiences" {
+		a, _, _, e := npclient.AudiencesSnapshot()
+		return a, e
+	}
+
+	if !npclient.supportsAssessment() {
 		return nil, site.ErrAssessmentUnsupported
 	}
 	doc, err := npclient.getAssessmentPage("index.php")
 	if err != nil {
 		return nil, err
 	}
-	return parseAssessment(doc, npclient.Location, util.Now())
+	return npclient.assessmentFromPageForSite(doc, util.Now())
 }
 
 func (npclient *Site) GetBonusPerHour() (float64, error) {
@@ -179,8 +264,20 @@ func (npclient *Site) GetBonusPerHour() (float64, error) {
 // GetAssessmentHnR reads aggregate counters only. It does not decide whether
 // any individual torrent has fulfilled its H&R obligation.
 func (npclient *Site) GetAssessmentHnR() (*site.AssessmentHnR, error) {
-	if !npclient.supportsNicePTAssessment() {
+	if npclient.assessmentSiteKind() == "audiences" {
+		_, h, _, e := npclient.AudiencesSnapshot()
+		return h, e
+	}
+
+	if !npclient.supportsAssessment() {
 		return nil, site.ErrAssessmentUnsupported
+	}
+	policy, err := npclient.GetAssessmentPolicy()
+	if err != nil {
+		return nil, err
+	}
+	if !policy.RequiresHnR {
+		return nil, nil
 	}
 	doc, err := npclient.getAssessmentPage("index.php")
 	if err != nil {
@@ -213,14 +310,31 @@ func (npclient *Site) downloadAssessmentTorrent(torrentURL, id string) ([]byte, 
 	if npclient == nil || npclient.SiteConfig == nil || npclient.HttpClient == nil {
 		return nil, "", &site.AssessmentFetchError{Kind: site.AssessmentFetchTransport}
 	}
-	contents, err := fetchAssessmentTorrentWithRetry(func() (*azuretls.Response, error) {
+	fetch := func() (*azuretls.Response, error) {
 		return npclient.HttpClient.Do(&azuretls.Request{
 			Method: "GET", Url: torrentURL, NoCookie: true,
 			TimeOut: npclient.assessmentMetadataTimeout,
 			OrderedHeaders: util.GetHttpReqHeaders(npclient.GetDefaultHttpHeaders(),
 				npclient.SiteConfig.Cookie, site.GetUa(npclient)),
 		})
-	}, time.Sleep, npclient.closeAssessmentIdleConnections)
+	}
+	if npclient.assessmentSiteKind() == "audiences" {
+		raw := fetch
+		fetch = func() (*azuretls.Response, error) { return audiencesDownload(raw) }
+	}
+	if npclient.GetName() == "qingwa" {
+		raw := fetch
+		fetch = func() (*azuretls.Response, error) {
+			res, err := raw()
+			if err == nil && res != nil && res.StatusCode == 200 && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "text/html") {
+				if e := site.MetadataPageError("qingwa", res.Url, res.Body); e != nil {
+					return nil, e
+				}
+			}
+			return res, err
+		}
+	}
+	contents, err := fetchAssessmentTorrentWithRetry(fetch, time.Sleep, npclient.closeAssessmentIdleConnections)
 	if err != nil {
 		return nil, "", err
 	}
@@ -235,10 +349,21 @@ func fetchAssessmentTorrentWithRetry(fetch func() (*azuretls.Response, error),
 	sleep func(time.Duration), closeIdle func()) ([]byte, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		res, err := fetch()
+		if errors.Is(err, site.ErrTorrentPermission) || errors.Is(err, site.ErrMetadataLogin) || errors.Is(err, site.ErrMetadataLimit) {
+			return nil, err
+		}
+		if hold, ok := err.(*site.AudiencesCooldown); ok {
+			return nil, hold
+		}
 		if res != nil {
 			if strings.Contains(res.Url, "/login.php") ||
 				res.Request != nil && strings.Contains(res.Request.Url, "/login.php") {
 				return nil, &site.AssessmentFetchError{Kind: site.AssessmentFetchLogin}
+			}
+			if res.StatusCode == 429 || (res.StatusCode == 503 && res.Header.Get("Retry-After") != "") {
+				if rate, ok := util.FetchStatusError(res.StatusCode, res.Header).(*util.RetryAfterError); ok {
+					return nil, &site.AssessmentFetchError{Kind: site.AssessmentFetchHTTP, HTTPStatus: res.StatusCode, RetryUntil: rate.Until}
+				}
 			}
 			if res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 429 {
 				return nil, &site.AssessmentFetchError{Kind: site.AssessmentFetchHTTP, HTTPStatus: res.StatusCode}
@@ -599,6 +724,152 @@ func parseAssessment(doc *goquery.Document, location *time.Location, updatedAt i
 	return assessment, nil
 }
 
+func parseUBitsAssessment(doc *goquery.Document, location *time.Location, updatedAt int64) (*site.Assessment, error) {
+	if doc == nil {
+		return nil, fmt.Errorf("assessment page has no document")
+	}
+	var blocks []string
+	doc.Find("a").Each(func(_ int, selection *goquery.Selection) {
+		text := normalizeAssessmentText(selection.Text())
+		if assessmentNameRE.MatchString(text) {
+			blocks = append(blocks, text)
+		}
+	})
+	if len(blocks) != 1 {
+		return nil, fmt.Errorf("expected one UBits assessment banner, found %d", len(blocks))
+	}
+	text := blocks[0]
+	nameMatch := assessmentNameRE.FindStringSubmatch(text)
+	timeMatch := assessmentTimeRE.FindStringSubmatch(text)
+	if strings.TrimSpace(nameMatch[1]) == "" || timeMatch == nil {
+		return nil, fmt.Errorf("UBits assessment banner has invalid name or time range")
+	}
+	if location == nil {
+		location, _ = time.LoadLocation("Asia/Shanghai")
+	}
+	startsAt, err := time.ParseInLocation("2006-01-02 15:04:05", timeMatch[1], location)
+	if err != nil {
+		return nil, fmt.Errorf("UBits assessment start time is invalid")
+	}
+	endsAt, err := time.ParseInLocation("2006-01-02 15:04:05", timeMatch[2], location)
+	if err != nil || !endsAt.After(startsAt) {
+		return nil, fmt.Errorf("UBits assessment end time is invalid")
+	}
+	matches := ubitsAssessmentMetricRE.FindAllStringSubmatch(text, -1)
+	if len(matches) != 2 || len(assessmentIndexRE.FindAllStringIndex(text, -1)) != 2 {
+		return nil, fmt.Errorf("UBits assessment banner must contain upload and seeding-point requirements")
+	}
+	assessment := &site.Assessment{Name: strings.TrimSpace(nameMatch[1]), StartsAt: startsAt.Unix(), EndsAt: endsAt.Unix(), UpdatedAt: updatedAt}
+	seen := map[string]bool{}
+	reportedPassed := true
+	for _, match := range matches {
+		label, requiredText, currentText := match[1], match[2], match[3]
+		reportedPassed = reportedPassed && match[4] == "通过"
+		if seen[label] {
+			return nil, fmt.Errorf("UBits assessment repeats a requirement")
+		}
+		seen[label] = true
+		if label == "上传增量" {
+			required, err := parseAssessmentTraffic(requiredText)
+			if err != nil || required <= 0 {
+				return nil, fmt.Errorf("UBits upload requirement is invalid")
+			}
+			current, err := parseAssessmentTraffic(currentText)
+			if err != nil {
+				return nil, fmt.Errorf("UBits upload progress is invalid")
+			}
+			assessment.UploadedRequired, assessment.Uploaded = required, current
+			continue
+		}
+		required, err := parseAssessmentNumber(requiredText)
+		if err != nil || required <= 0 {
+			return nil, fmt.Errorf("UBits seeding-point requirement is invalid")
+		}
+		current, err := parseAssessmentNumber(currentText)
+		if err != nil || current < 0 {
+			return nil, fmt.Errorf("UBits seeding-point progress is invalid")
+		}
+		// Keep the site's official exam target here. Personal stretch goals
+		// (such as 100,000 points) are tracked by planning, never by pass/fail.
+		assessment.BonusRequired = required
+		assessment.Bonus = current
+	}
+	assessment.Requirements = []site.AssessmentRequirement{
+		{Key: site.AssessmentRequirementUpload, Required: float64(assessment.UploadedRequired), Current: float64(assessment.Uploaded)},
+		{Key: site.AssessmentRequirementBonus, Required: assessment.BonusRequired, Current: assessment.Bonus},
+	}
+	assessment.ReportedPassed = &reportedPassed
+	return assessment, nil
+}
+
+var hdhomeRemainingRE = regexp.MustCompile(`离新人考核结束还有\s*([0-9]+)天\s*([0-9]+)时`)
+
+func parseHDHomeAssessment(doc *goquery.Document, _ *time.Location, updatedAt int64) (*site.Assessment, error) {
+	if doc == nil {
+		return nil, fmt.Errorf("assessment page has no document")
+	}
+	text := normalizeAssessmentText(doc.Find("body").Text())
+	remaining := hdhomeRemainingRE.FindStringSubmatch(text)
+	if remaining == nil {
+		return nil, fmt.Errorf("HDHome newcomer assessment banner is absent")
+	}
+	days, err1 := strconv.ParseInt(remaining[1], 10, 64)
+	hours, err2 := strconv.ParseInt(remaining[2], 10, 64)
+	if err1 != nil || err2 != nil || days < 0 || hours < 0 || hours >= 24 {
+		return nil, fmt.Errorf("HDHome assessment remaining time is invalid")
+	}
+	// The site displays only whole hours. Round the observation down so the
+	// derived deadline remains stable throughout the current hour.
+	anchor := updatedAt - updatedAt%3600
+	endsAt := anchor + (days*24+hours)*3600
+	startsAt := endsAt - 30*24*3600
+	readRemaining := func(label string) (float64, error) {
+		re := regexp.MustCompile(label + `\s*：?\s*还需要\s*([0-9][0-9,.]*)\s*([A-Za-z]+)?`)
+		banner := strings.SplitN(text[strings.Index(text, remaining[0]):], "你也可以", 2)[0]
+		if regexp.MustCompile(label + `\s*：?\s*已通过`).MatchString(banner) {
+			return 0, nil
+		}
+		m := re.FindStringSubmatch(banner)
+		if m == nil {
+			return 0, fmt.Errorf("HDHome assessment %s requirement is missing", label)
+		}
+		return parseAssessmentNumber(m[1])
+	}
+	ratio, err := readRemaining("做种率")
+	if err != nil {
+		return nil, err
+	}
+	up, err := readRemaining("上传量")
+	if err != nil {
+		return nil, err
+	}
+	down, err := readRemaining("下载量")
+	if err != nil {
+		return nil, err
+	}
+	points, err := readRemaining("做种积分")
+	if err != nil {
+		return nil, err
+	}
+	assessment := &site.Assessment{Name: "HDHome newcomer exam", StartsAt: startsAt, EndsAt: endsAt, UpdatedAt: updatedAt}
+	assessment.Requirements = []site.AssessmentRequirement{
+		{Key: site.AssessmentRequirementUpload, Required: 300 * float64(1<<30), Current: maxFloat(0, (300-up)*float64(1<<30))},
+		{Key: site.AssessmentRequirementDownload, Required: 100 * float64(1<<30), Current: math.Floor(maxFloat(0, (100-down)*float64(1<<30)))},
+		{Key: site.AssessmentRequirementBonus, Required: 12000, Current: maxFloat(0, 12000-points)},
+		{Key: site.AssessmentRequirementRatio, Required: 30, Current: maxFloat(0, 30-ratio)},
+	}
+	passed := ratio == 0 && up == 0 && down == 0 && points == 0
+	assessment.ReportedPassed = &passed
+	return assessment, nil
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func parseAssessmentTraffic(text string) (int64, error) {
 	value, err := util.RAMInBytes(strings.ReplaceAll(strings.Join(strings.Fields(text), ""), ",", ""))
 	if err != nil || value < 0 {
@@ -668,4 +939,38 @@ func parseAssessmentHnR(doc *goquery.Document, updatedAt int64) (*site.Assessmen
 		return nil, fmt.Errorf("invalid H&R limit")
 	}
 	return &site.AssessmentHnR{Inspecting: counts[0], Unreached: counts[1], Limit: counts[2], UpdatedAt: updatedAt}, nil
+}
+
+func (np *Site) PersonalSeedingPoints() (float64, error) {
+	if np.assessmentSiteKind() != "ubits" {
+		return 0, site.ErrAssessmentUnsupported
+	}
+	doc, err := np.getAssessmentPage("index.php")
+	if err != nil {
+		return 0, err
+	}
+	base, err := url.Parse(np.SiteConfig.Url)
+	if err != nil {
+		return 0, err
+	}
+	owner := completionOwner(doc, base)
+	if owner == "" {
+		return 0, fmt.Errorf("unknown profile owner")
+	}
+	profile, err := np.getAssessmentPage("userdetails.php?id=" + owner)
+	if err != nil {
+		return 0, err
+	}
+	if completionOwner(profile, base) != owner {
+		return 0, fmt.Errorf("profile owner changed")
+	}
+	m := regexp.MustCompile(`做种积分\s*([0-9,.]+)\s*[(（]更新时间[:：]\s*([0-9-]+ [0-9:]+)`).FindStringSubmatch(normalizeAssessmentText(profile.Find("body").Text()))
+	if m == nil {
+		return 0, fmt.Errorf("missing profile seeding points")
+	}
+	updated, e := time.ParseInLocation("2006-01-02 15:04:05", m[2], np.Location)
+	if e != nil || time.Since(updated) > 7*24*time.Hour || time.Until(updated) > time.Hour {
+		return 0, fmt.Errorf("invalid or stale profile points")
+	}
+	return parseAssessmentNumber(m[1])
 }

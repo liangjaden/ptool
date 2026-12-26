@@ -59,6 +59,13 @@ func GetTorrentContent(torrent string, defaultSite string,
 	filename string, id string, isLocal bool, err error) {
 	isLocal = !forceRemote && (forceLocal || torrent == "-" || !util.IsUrl(torrent) && (strings.HasSuffix(
 		util.TrimAnySuffix(torrent, constants.ProcessedFilenameSuffixes...), ".torrent")))
+	diagnosticSource := torrent
+	if !isLocal {
+		diagnosticSource = "remote torrent"
+		if util.IsUrl(torrent) {
+			diagnosticSource = util.RedactURL(torrent)
+		}
+	}
 	// site torrent id or url
 	if !isLocal {
 		if util.IsPureTorrentUrl(torrent) {
@@ -81,25 +88,25 @@ func GetTorrentContent(torrent string, defaultSite string,
 				if domainSiteMap[domain], err = tpl.GuessSiteByDomain(domain, defaultSite); err == nil {
 					_sitename = domainSiteMap[domain]
 				} else {
-					log.Tracef("Failed to find match site for %s: %v", domain, err)
+					log.Tracef("Failed to find matching site for %s", diagnosticSource)
 				}
 			}
 			if _sitename == "" {
-				log.Tracef("Torrent %s: url does not match any site. will use provided default site", torrent)
+				log.Tracef("Torrent %s: url does not match any site. will use provided default site", diagnosticSource)
 			} else {
 				sitename = _sitename
 			}
 		}
 		if sitename == "" {
-			log.Tracef("%s: no site found, try to download torrent from url directly", torrent)
+			log.Tracef("%s: no site found, try to download torrent from url directly", diagnosticSource)
 			var urlObj *url.URL
 			var httpClient *azuretls.Session
 			var headers [][]string
 			if urlObj, err = url.Parse(torrent); err != nil {
-				err = fmt.Errorf("%s: no site found and url is invalid", torrent)
-			} else if httpClient, headers, err = site.CreateSiteHttpClient(&config.SiteConfigStruct{},
+				err = fmt.Errorf("%s: no site found and url is invalid", diagnosticSource)
+			} else if httpClient, headers, err = site.CreateSiteHttpClient(&config.SiteConfigStruct{Url: urlObj.Scheme + "://" + urlObj.Host},
 				config.Get()); err != nil {
-				err = fmt.Errorf("%s: no site found and failed to create public http client", torrent)
+				err = fmt.Errorf("%s: no site found and failed to create public http client", diagnosticSource)
 			} else {
 				downloadUrl := torrent
 				btsite := public.GetSiteByDomain(defaultSite, urlObj.Hostname())
@@ -114,7 +121,7 @@ func GetTorrentContent(torrent string, defaultSite string,
 							downloadUrl = strings.ReplaceAll(downloadUrl, "{{origin}}", urlObj.Scheme+"://"+urlObj.Host)
 						}
 					}
-					log.Tracef("found public bittorrent site %s torrent download url %s", btsite.Name, downloadUrl)
+					log.Tracef("found public bittorrent site %s torrent download url %s", btsite.Name, util.RedactURL(downloadUrl))
 				}
 				if beforeDownload != nil {
 					if err = beforeDownload(sitename, id); err != nil {
@@ -130,7 +137,7 @@ func GetTorrentContent(torrent string, defaultSite string,
 				var res *azuretls.Response
 				var header http.Header
 				if res, header, err = util.FetchUrlWithAzuretls(downloadUrl, httpClient, "", "", headers); err != nil {
-					err = fmt.Errorf("%s: failed to fetch: %w", torrent, err)
+					err = fmt.Errorf("%s: remote torrent fetch failed", diagnosticSource)
 				} else {
 					content = res.Body
 					filename = util.ExtractFilenameFromHttpHeader(header)
@@ -147,10 +154,13 @@ func GetTorrentContent(torrent string, defaultSite string,
 			}
 			siteInstance, err = site.CreateSite(sitename)
 			if err != nil {
-				err = fmt.Errorf("failed to create site %s: %w", sitename, err)
+				err = fmt.Errorf("%s: failed to create torrent site", diagnosticSource)
 				return
 			}
 			content, filename, id, err = siteInstance.DownloadTorrent(torrent)
+			if err != nil {
+				err = fmt.Errorf("%s: site torrent download failed", diagnosticSource)
+			}
 			siteDownloadTimeMap[sitename] = time.Now().UnixMilli()
 		}
 	} else {
@@ -189,22 +199,22 @@ func GetTorrentContent(torrent string, defaultSite string,
 		return
 	}
 	if !util.BytesHasAnyStringPrefix(content, constants.TorrentFileMagicNumbers...) {
-		err = fmt.Errorf("%s: is NOT a valid .torrent contents", torrent)
+		err = fmt.Errorf("%s: is NOT a valid .torrent contents", diagnosticSource)
 		return
 	}
 	if tinfo, err = torrentutil.ParseTorrent(content); err != nil {
-		msg := fmt.Sprintf("%s: failed to parse torrent: %v", torrent, err)
+		msg := fmt.Sprintf("%s: failed to parse torrent metadata", diagnosticSource)
 		if ignoreParsingError {
-			log.Debugf(msg)
+			log.Debug(msg)
 			err = nil
 		} else {
-			err = fmt.Errorf(msg)
+			err = fmt.Errorf("%s", msg)
 		}
 		return
 	}
 	if sitename == "" {
 		if _sitename, err := tpl.GuessSiteByTrackers(tinfo.Trackers, defaultSite); err != nil {
-			log.Warnf("Failed to find match site for %s by trackers: %v", torrent, err)
+			log.Warnf("Failed to find matching site for %s by trackers", diagnosticSource)
 		} else if _sitename != "" {
 			sitename = _sitename
 		} else if site := public.GetSiteByDomain(defaultSite, tinfo.Trackers...); site != nil {

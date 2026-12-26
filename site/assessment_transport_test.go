@@ -306,7 +306,7 @@ func TestAssessmentTransportVerifiesCAHostnameAndSessionInsecureSetting(t *testi
 	}
 }
 
-func TestAssessmentTransportFactoryLeavesOrdinaryAndProxySessionsUnchanged(t *testing.T) {
+func TestSiteTransportFactoryBoundsAllDirectSessionsAndPreservesProxy(t *testing.T) {
 	isolatedSiteSessionCache(t)
 	ordinary := cachedTestSiteSession(t, "ordinary", "https://ordinary.invalid/", false, 37)
 	direct := cachedTestSiteSession(t, "assessment", "https://assessment.invalid/", true, 37)
@@ -318,8 +318,8 @@ func TestAssessmentTransportFactoryLeavesOrdinaryAndProxySessionsUnchanged(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ordinary.Transport != nil || proxied.Transport != nil || direct.Transport == nil {
-		t.Fatal("only the direct assessment session should initialize the replacement TLS transport")
+	if ordinary.Transport == nil || proxied.Transport != nil || direct.Transport == nil {
+		t.Fatal("all direct sessions should initialize the bounded TLS transport; proxy remains unchanged")
 	}
 	if proxied.ProxyDialer == nil || direct.ProxyDialer != nil || direct == proxied || direct == ordinary {
 		t.Fatal("assessment TLS setup changed proxy behavior or shared a connection pool")

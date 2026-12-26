@@ -48,11 +48,6 @@ func sites(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	log.Tracef("iyuu token: %s", config.Get().IyuuToken)
-	if config.Get().IyuuToken == "" {
-		return fmt.Errorf("you must config iyuuToken in ptool.toml to use iyuu functions")
-	}
-
 	iyuuApiSites, err := iyuu.IyuuApiSites(config.Get().IyuuToken)
 	if err != nil {
 		return fmt.Errorf("failed to get iyuu sites: %w", err)

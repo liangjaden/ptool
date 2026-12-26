@@ -1,0 +1,10 @@
+[Unit]
+Description=Run protected Audiences assessment and promotion checks
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=1300
+ExecStart=/usr/bin/python3 -B /root/.config/ptool/audiences-status.py --schedule --guard-trial /root/.config/ptool/audiences-trial.json

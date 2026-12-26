@@ -1,0 +1,11 @@
+[Unit]
+Description=Observe Iloli retention every 15 minutes after the prior run
+
+[Timer]
+OnBootSec=5m
+OnUnitInactiveSec=15m
+AccuracySec=30s
+Unit=iloli-retention-watch.service
+
+[Install]
+WantedBy=timers.target

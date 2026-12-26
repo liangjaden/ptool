@@ -5,6 +5,18 @@ import (
 	"testing"
 )
 
+func TestLifecyclePriority(t *testing.T) {
+	if LifecycleNewcomer.Priority() >= LifecycleCommitment.Priority() ||
+		LifecycleCommitment.Priority() >= LifecycleRetention.Priority() ||
+		LifecycleRetention.Priority() >= LifecyclePostRetentionUpgrade.Priority() {
+		t.Fatal("lifecycle ordering changed")
+	}
+	if TimeConditionPriority(true, false) >= TimeConditionPriority(false, true) ||
+		TimeConditionPriority(false, true) >= TimeConditionPriority(false, false) {
+		t.Fatal("time condition ordering changed")
+	}
+}
+
 func assessmentModelFixture() *Assessment {
 	return &Assessment{StartsAt: 100, EndsAt: 200, Requirements: []AssessmentRequirement{
 		{Key: AssessmentRequirementUpload, Required: 100, Current: 100},
@@ -14,8 +26,8 @@ func assessmentModelFixture() *Assessment {
 
 func TestAssessmentVariableRequirementsAndDeadlineGate(t *testing.T) {
 	a := assessmentModelFixture()
-	if !a.Valid() || !a.Complete() || a.ReadyForBrush(199) || !a.ReadyForBrush(200) {
-		t.Fatal("complete variable requirements must unlock brushing only when the deadline elapses")
+	if !a.Valid() || !a.Complete() || a.ReadyForBrush(199) || a.ReadyForBrush(200+86400) {
+		t.Fatal("complete variable requirements must still await the delayed completion recheck")
 	}
 	required, current, present := a.Requirement("site_specific_points")
 	if !present || required != 25 || current != 25 {
@@ -63,8 +75,8 @@ func TestAssessmentInvalidSnapshotsFailClosed(t *testing.T) {
 func TestAssessmentLegacyFourRequirementsRemainSupported(t *testing.T) {
 	a := &Assessment{StartsAt: 100, EndsAt: 200, UploadedRequired: 1, Uploaded: 1,
 		DownloadedRequired: 2, Downloaded: 2, SeedHoursRequired: 3, SeedHours: 3, BonusRequired: 4, Bonus: 4}
-	if !a.Valid() || !a.Complete() || !a.ReadyForBrush(200) {
-		t.Fatal("valid complete legacy assessment should retain its behavior")
+	if !a.Valid() || !a.Complete() || a.ReadyForBrush(200+86400) {
+		t.Fatal("valid legacy counters must still await the completion review")
 	}
 	if required, current, present := a.Requirement(AssessmentRequirementDownload); !present || required != 2 || current != 2 {
 		t.Fatal("legacy requirement lookup failed")
@@ -88,8 +100,8 @@ func TestAssessmentOfficialFailureCannotUnlockBrushing(t *testing.T) {
 		t.Fatal("numeric completion must not override the site's explicit failure verdict")
 	}
 	reported = true
-	if a.ReadyForBrush(199) || !a.ReadyForBrush(200) {
-		t.Fatal("official passing still requires the deadline to elapse")
+	if a.ReadyForBrush(199) || a.ReadyForBrush(200+86400) {
+		t.Fatal("numeric passing still requires a delayed completion recheck")
 	}
 }
 
@@ -107,5 +119,40 @@ func TestAssessmentPolicyAllowsDifferentSiteRules(t *testing.T) {
 	p.MinRatio = math.NaN()
 	if p.Validate() == nil {
 		t.Fatal("invalid numeric policy must fail")
+	}
+}
+
+func TestOfficialTerminalAssessmentProofDoesNotInventProgress(t *testing.T) {
+	passed := true
+	a := &Assessment{FinalizedAt: 200, UpdatedAt: 300, ReportedPassed: &passed}
+	if !a.Valid() || !a.Complete() || !a.ReadyForBrush(200+86400) || a.ReadyForBrush(200+86400-1) {
+		t.Fatal("official terminal pass must unlock only after its recorded time")
+	}
+	if _, _, present := a.Requirement(AssessmentRequirementDownload); present {
+		t.Fatal("final notification fabricated numeric requirements")
+	}
+	for _, name := range []string{"denied", "unknown verdict", "future receipt", "mixed active cycle", "mixed requirements", "mixed legacy counters"} {
+		t.Run(name, func(t *testing.T) {
+			b := *a
+			switch name {
+			case "denied":
+				failed := false
+				b.ReportedPassed = &failed
+			case "unknown verdict":
+				b.ReportedPassed = nil
+			case "future receipt":
+				b.FinalizedAt = 400
+			case "mixed active cycle":
+				b.StartsAt = 100
+				b.EndsAt = 400
+			case "mixed legacy counters":
+				b.DownloadedRequired = 1
+			case "mixed requirements":
+				b.Requirements = []AssessmentRequirement{{Key: "bonus", Required: 1, Current: 0}}
+			}
+			if b.Valid() || b.Complete() || b.ReadyForBrush(300) {
+				t.Fatal("ambiguous terminal receipt passed")
+			}
+		})
 	}
 }

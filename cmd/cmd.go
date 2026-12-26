@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/c-bata/go-prompt"
@@ -34,6 +37,7 @@ visit https://github.com/sagan/ptool for source codes and other infomation.`,
 	SilenceUsage:       true,
 	DisableSuggestions: true,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		client.SetContext(cmd.Context())
 		if config.InShell && config.Get().ShellMaxHistory > 0 && (os.Args[1] != "exit" && os.Args[1] != "exitf") {
 			in := strings.Join(os.Args[1:], " ")
 			ShellHistory.Write(in)
@@ -49,6 +53,8 @@ var (
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	// cobra-prompt will start a new cobra context each time executing a command
 	cobra.OnInitialize(sync.OnceFunc(func() {
 		if config.Fork {
@@ -74,7 +80,7 @@ func Execute() {
 		isTty := term.IsTerminal(int(os.Stdin.Fd()))
 		width, height, _ := term.GetSize(int(os.Stdout.Fd()))
 		log.SetLevel(log.Level(logLevel))
-		log.Debugf("ptool start: %v", os.Args)
+		log.Debug("ptool start")
 		log.Debugf("tty=%t, width=%d, height=%d", isTty, width, height)
 		log.Infof("config file: %s/%s", config.ConfigDir, config.ConfigFile)
 		if config.GlobalLock {
@@ -118,12 +124,12 @@ func Execute() {
 	// Must use RunE to capture error.
 	// Returned errors:
 	// Unknown command (specified direct subcommand not found), unknown shorthand flag,
-	err := RootCmd.Execute()
+	err := RootCmd.ExecuteContext(ctx)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "unknown command ") {
-			log.Debugf("Unknown command. Try to parse input as alias: %v", os.Args)
+			log.Debug("Unknown command. Try to parse input as alias")
 			os.Args = append([]string{os.Args[0], "alias"}, os.Args[1:]...)
-			err = RootCmd.Execute()
+			err = RootCmd.ExecuteContext(ctx)
 		}
 		if err != nil {
 			fmt.Printf("Error: %v.\n", err)

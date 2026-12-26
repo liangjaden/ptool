@@ -1,8 +1,10 @@
 package brush
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/sagan/ptool/client"
 	"github.com/sagan/ptool/cmd"
 	"github.com/sagan/ptool/cmd/brush/strategy"
+	"github.com/sagan/ptool/cmd/common"
 	"github.com/sagan/ptool/config"
 	"github.com/sagan/ptool/site"
 	"github.com/sagan/ptool/stats"
@@ -29,16 +32,18 @@ var command = &cobra.Command{
 }
 
 var (
-	dryRun    = false
-	addPaused = false
-	ordered   = false
-	force     = false
-	maxSites  = int64(0)
+	dryRun        = false
+	addPaused     = false
+	ordered       = false
+	force         = false
+	maxSites      = int64(0)
+	reconcileOnly = false
 )
 
 func init() {
 	command.Flags().BoolVarP(&dryRun, "dry-run", "d", false, "Dry run. Do not actually controlling client")
 	command.Flags().BoolVarP(&addPaused, "add-paused", "", false, "Add torrents to client in paused state")
+	command.Flags().BoolVar(&reconcileOnly, "reconcile-only", false, "Reconcile existing account-ratio tasks without discovering or adding torrents")
 	command.Flags().BoolVarP(&ordered, "ordered", "", false, "Brush sites provided in order")
 	command.Flags().BoolVarP(&force, "force", "", false, `Force mode. Ignore "`+config.NOADD_TAG+`" flag tag in client`)
 	command.Flags().Int64VarP(&maxSites, "max-sites", "", -1, "Allowed max succcess sites number, -1 == no limit")
@@ -52,7 +57,7 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	lock, err := config.LockConfigDirFile(fmt.Sprintf(config.CLIENT_LOCK_FILE, clientName))
+	lock, err := acquireBrushClientLock(cmd.Context(), clientName, brushClientLockWait)
 	if err != nil {
 		return err
 	}
@@ -63,27 +68,100 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 	if !ordered {
 		rand.Shuffle(len(sitenames), func(i, j int) { sitenames[i], sitenames[j] = sitenames[j], sitenames[i] })
 	}
+	return runBrushCycle(common.ClientPhases(cmd.Context(), lock, clientInstance), clientInstance, sitenames, site.CreateSite, cycleOptions{
+		DryRun: dryRun, AddPaused: addPaused, Force: force, MaxSites: maxSites, ReconcileOnly: reconcileOnly,
+	})
+}
+
+// cycleOptions belongs to one invocation. A lifecycle handoff must never inherit
+// --force or --add-paused from another command in the same process.
+type cycleOptions struct {
+	DryRun, AddPaused, Force bool
+	AllowIdle                bool
+	ReconcileOnly            bool
+	MaxSites                 int64
+}
+
+// RunAssessmentUpgrade executes one ordinary brushing cycle for this account.
+// The caller holds the shared client lock for the entire assessment/handoff;
+// reacquiring it here would deadlock. The ordinary planning and mutation gates
+// still fetch fresh assessment/H&R proof and retain all protected torrents.
+func RunAssessmentUpgrade(ctx context.Context, ci client.Client, si site.Site, preview bool) error {
+	if ci == nil || si == nil || si.GetSiteConfig() == nil || !si.GetSiteConfig().UsesAssessment() {
+		return fmt.Errorf("assessment upgrade requires an opted-in account and client")
+	}
+	ci.PurgeCache()
+	return runBrushCycle(ctx, ci, []string{si.GetName()}, func(string) (site.Site, error) {
+		return si, nil
+	}, cycleOptions{DryRun: preview, MaxSites: 1, AllowIdle: true})
+}
+
+func runBrushCycle(ctx context.Context, clientInstance client.Client, sitenames []string,
+	loadSite func(string) (site.Site, error), options cycleOptions) (err error) {
+	dryRun, addPaused, force, maxSites := options.DryRun, options.AddPaused, options.Force, options.MaxSites
 	sitenames = util.UniqueSlice(sitenames)
+	completedCycles := 0
+	var qingwaController *qingwaBrushController
+	executeMutation := func(si site.Site, mutate func() error) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return executeBrushMutation(si, func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := qingwaController.beforeMutation(); err != nil {
+				return err
+			}
+			return mutate()
+		})
+	}
 	cntSuccessSite := int64(0)
 	cntSkipSite := int64(0)
 	cntAddTorrents := int64(0)
 	cntDeleteTorrents := int64(0)
 	// Successful adds can precede their appearance in the client's snapshot.
 	pendingAdditions := map[string]int64{}
+	pendingSites := map[string]string{}
 	addedRootDirs := map[string]bool{}
-	var statDb *stats.StatDb
-	if config.Get().BrushEnableStats {
-		statDb, err = stats.NewDb(filepath.Join(config.ConfigDir, config.STATS_FILENAME))
-		if err != nil {
-			log.Warnf("Failed to create stats db: %v.", err)
-		}
-	}
-
 siteLoop:
 	for i, sitename := range sitenames {
-		siteInstance, err := site.CreateSite(sitename)
+		qingwaController = nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		siteInstance, err := loadSite(sitename)
 		if err != nil {
 			log.Errorf("Failed to get instance of site %s: %v", sitename, err)
+			continue
+		}
+		if source, ok := siteInstance.(site.RatioBrushSource); ok {
+			added, ratioErr := runRatioBrush(ctx, clientInstance, source, options)
+			if ratioErr != nil {
+				return fmt.Errorf("account-ratio brush %s: %w", sitename, ratioErr)
+			}
+			cntAddTorrents += int64(added)
+			cntSuccessSite++ // A valid idle budget/scan is a successful no-op.
+			completedCycles++
+			if maxSites >= 0 && cntSuccessSite >= maxSites {
+				break
+			}
+			continue
+		}
+		if options.ReconcileOnly {
+			return fmt.Errorf("reconcile-only requires an account-ratio API site")
+		}
+		if site.QingwaRetentionEnabled(siteInstance.GetSiteConfig()) && siteInstance.GetSiteConfig().BrushQingwaProgress {
+			report, progressErr := RunQingwaProgress(ctx, clientInstance, siteInstance, QingwaProgressOptions{DryRun: dryRun, AddPaused: addPaused, Pages: 2}, os.Stderr)
+			if progressErr != nil {
+				return progressErr
+			}
+			log.Printf("Qingwa combined progression: mode=%s, points/hour=%.3f, counted-gap=%s, budget=%s", report.Plan.Mode, report.Plan.PointsPerHour, util.BytesSize(float64(report.Plan.CountedDownloadRemaining)), util.BytesSize(float64(report.Plan.DownloadBudget)))
+			cntSuccessSite++
+			completedCycles++
+			if maxSites >= 0 && cntSuccessSite >= maxSites {
+				break
+			}
 			continue
 		}
 		if ready, reason := brushAssessmentReady(siteInstance); !ready {
@@ -91,9 +169,24 @@ siteLoop:
 			cntSkipSite++
 			continue
 		}
+		qingwaController, err = prepareQingwaBrush(ctx, clientInstance, siteInstance, dryRun)
+		if err != nil {
+			log.Warnf("Skip site %s: %v", sitename, err)
+			cntSkipSite++
+			continue
+		}
+		if qingwaController != nil && !qingwaController.decision.AllowBrush {
+			// A verified retention hold is a successful scheduled maintenance run.
+			cntSuccessSite++
+			completedCycles++
+			if maxSites >= 0 && cntSuccessSite >= maxSites {
+				break
+			}
+			continue
+		}
 		log.Printf("Brush client %s site %s", clientInstance.GetName(), sitename)
 		status, err := clientInstance.GetStatus()
-		if err != nil {
+		if err != nil || status == nil {
 			log.Printf("Failed to get client %s status: %v", clientInstance.GetName(), err)
 			continue
 		}
@@ -112,9 +205,23 @@ siteLoop:
 		} else if noadd {
 			log.Printf("Client %s in NoAdd status. Do not fetch site new torrents", clientInstance.GetName())
 		} else {
-			siteTorrents, err = siteInstance.GetLatestTorrents(true)
+			if lockErr := common.SiteRead(ctx, func() { siteTorrents, err = siteInstance.GetLatestTorrents(true) }); lockErr != nil {
+				return lockErr
+			}
+			var statusErr error
+			status, statusErr = clientInstance.GetStatus()
+			if statusErr != nil || status == nil {
+				return fmt.Errorf("client status unavailable after site scan")
+			}
+			noadd = !force && status.NoAdd
+			if noadd || status.UploadSpeedLimit > 0 && (status.UploadSpeedLimit < strategy.SLOW_UPLOAD_SPEED || float64(status.UploadSpeed)/float64(status.UploadSpeedLimit) >= strategy.BANDWIDTH_FULL_PERCENT) {
+				siteTorrents = nil
+			}
 			if err != nil {
 				log.Printf("failed to fetch site %s torrents: %v", sitename, err)
+				if options.AllowIdle {
+					return fmt.Errorf("upgrade candidate scan failed; retry on the next scheduled cycle")
+				}
 			}
 		}
 
@@ -180,11 +287,12 @@ siteLoop:
 			util.BytesSize(float64(status.FreeSpaceOnDisk)),
 		)
 		log.Printf(
-			"Fetched site %s torrents: %d; Client add / modify / stall / delete torrents: %d / %d / %d / %d. Msg: %s",
+			"Fetched site %s torrents: %d; Client add / modify / pause / stall / delete torrents: %d / %d / %d / %d / %d. Msg: %s",
 			siteInstance.GetName(),
 			len(siteTorrents),
 			len(result.AddTorrents),
 			len(result.ModifyTorrents),
+			len(result.PauseTorrents),
 			len(result.StallTorrents),
 			len(result.DeleteTorrents),
 			result.Msg,
@@ -192,7 +300,7 @@ siteLoop:
 
 		// Recheck the current category, protection tags and NoDel immediately
 		// before executing a plan that may mutate existing torrents.
-		if !dryRun && len(result.DeleteTorrents)+len(result.StallTorrents)+len(result.ResumeTorrents)+len(result.ModifyTorrents) > 0 {
+		if !dryRun && len(result.DeleteTorrents)+len(result.PauseTorrents)+len(result.StallTorrents)+len(result.ResumeTorrents)+len(result.ModifyTorrents) > 0 {
 			clientInstance.PurgeCache()
 			status, err = clientInstance.GetStatus()
 			if err != nil || status == nil {
@@ -203,6 +311,19 @@ siteLoop:
 			if err != nil {
 				log.Warnf("Skip site %s: cannot refresh brush torrents before applying plan: %v", sitename, err)
 				continue
+			}
+		}
+
+		// Promotion stops retain all contents and use a real pause. Recheck
+		// completion and user/protection state after any assessment request.
+		if !dryRun && len(result.PauseTorrents) > 0 {
+			allowed, err := executeMutation(siteInstance, func() error {
+				return pauseBrushPromotions(clientInstance, result.PauseTorrents)
+			})
+			if !allowed || err != nil {
+				log.Warnf("Skip site %s after promotion pause failure: %v", sitename, err)
+				cntSkipSite++
+				continue siteLoop
 			}
 		}
 
@@ -245,7 +366,7 @@ siteLoop:
 			deleteTorrentInfoHashes = append(deleteTorrentInfoHashes, clientTorrent.InfoHash)
 		}
 		if !dryRun && !status.NoDel && len(deleteTorrentInfoHashes) > 0 {
-			allowed, err := executeBrushMutation(siteInstance, func() error {
+			allowed, err := executeMutation(siteInstance, func() error {
 				var refreshErr error
 				deleteTorrentInfoHashes, refreshErr = refreshBrushMutationTargets(clientInstance, siteInstance, deleteTorrentInfoHashes, true)
 				if refreshErr != nil {
@@ -265,10 +386,17 @@ siteLoop:
 				continue siteLoop
 			}
 			log.Printf("Delete torrents result: error=%v", err)
+			if err != nil {
+				// A rejected/partial deletion cannot fund any part of this plan.
+				cntSkipSite++
+				continue siteLoop
+			}
 			if err == nil {
 				cntDeleteTorrents += int64(len(deleteTorrentInfoHashes))
-				if statDb != nil {
-					statDb.AddTorrentStats(brushSiteOption.Now, 1, deleteTorrentStats)
+				if config.Get().BrushEnableStats {
+					if writeErr := stats.AppendTorrentStats(filepath.Join(config.ConfigDir, config.STATS_FILENAME), brushSiteOption.Now, 1, deleteTorrentStats); writeErr != nil {
+						log.Warnf("Cannot append brush statistics: %v", writeErr)
+					}
 				}
 				// Learn k_site from deleted torrents using lifetime avg upload speed and recorded demand at add time
 				for _, st := range deleteTorrentStats {
@@ -303,7 +431,7 @@ siteLoop:
 			if dryRun {
 				continue
 			}
-			allowed, err := executeBrushMutation(siteInstance, func() error {
+			allowed, err := executeMutation(siteInstance, func() error {
 				targets, err := refreshBrushMutationTargets(clientInstance, siteInstance, []string{torrent.InfoHash}, false)
 				if err != nil || len(targets) == 0 {
 					return err
@@ -332,7 +460,7 @@ siteLoop:
 					clientInstance.GetName(), torrent.Name, torrent.InfoHash, torrent.Msg)
 			}
 			if !dryRun && len(resumeInfoHashes) > 0 {
-				allowed, err := executeBrushMutation(siteInstance, func() error {
+				allowed, err := executeMutation(siteInstance, func() error {
 					var refreshErr error
 					resumeInfoHashes, refreshErr = refreshBrushMutationTargets(clientInstance, siteInstance, resumeInfoHashes, false)
 					if refreshErr != nil || len(resumeInfoHashes) == 0 {
@@ -359,7 +487,7 @@ siteLoop:
 			if dryRun {
 				continue
 			}
-			allowed, err := executeBrushMutation(siteInstance, func() error {
+			allowed, err := executeMutation(siteInstance, func() error {
 				targets, err := refreshBrushMutationTargets(clientInstance, siteInstance, []string{torrent.InfoHash}, false)
 				if err != nil || len(targets) == 0 {
 					return err
@@ -382,7 +510,10 @@ siteLoop:
 			if dryRun {
 				continue
 			}
-			torrentdata, _, _, err := siteInstance.DownloadTorrent(torrent.DownloadUrl)
+			var torrentdata []byte
+			if lockErr := common.SiteRead(ctx, func() { torrentdata, _, _, err = siteInstance.DownloadTorrent(torrent.DownloadUrl) }); lockErr != nil {
+				return lockErr
+			}
 			if err != nil {
 				log.Printf("Failed to download: %s. Skip \n", err)
 				continue
@@ -414,7 +545,7 @@ siteLoop:
 					util.BytesSize(float64(tinfo.Size)), util.BytesSize(float64(available)))
 				continue
 			}
-			if addedRootDirs[tinfo.RootDir] || clientInstance.TorrentRootPathExists(tinfo.RootDir) {
+			if brushContentRootExists(clientInstance, addedRootDirs, tinfo) {
 				log.Printf("torrent rootpath %s existing in client. skip\n", tinfo.RootDir)
 				continue
 			}
@@ -444,16 +575,22 @@ siteLoop:
 				DisableSeedingLimits: protectHR,
 			}
 			if !dryRun {
-				allowed, addErr := executeBrushMutation(siteInstance, func() error {
-					if siteInstance.GetSiteConfig().UsesAssessment() {
-						latest, freshErr := verifyBrushAdditionSpace(clientInstance, pendingAdditions, brushClientOption.MinDiskSpace, tinfo, force)
-						if latest != nil && !force && latest.NoAdd {
-							noadd = true
-						}
-						if freshErr != nil {
-							return freshErr
-						}
+				submitted := false
+				allowed, addErr := executeMutation(siteInstance, func() error {
+					// Preserve unseen account reservations before the space refresh
+					// reconciles pending hashes against a newer client snapshot.
+					if err := qingwaController.verifyAddition(tinfo.Size, pendingAdditions); err != nil {
+						return err
 					}
+					latest, freshErr := verifyBrushAddition(clientInstance, pendingAdditions, pendingSites, addedRootDirs,
+						tinfo, torrent.Meta, brushSiteOption, brushClientOption, brushMaxTorrents, force)
+					if latest != nil && !force && latest.NoAdd {
+						noadd = true
+					}
+					if freshErr != nil {
+						return freshErr
+					}
+					submitted = true
 					return clientInstance.AddTorrent(torrentdata, torrentOption, torrent.Meta)
 				})
 				if !allowed {
@@ -463,9 +600,17 @@ siteLoop:
 				}
 				err = addErr
 				log.Printf("Add torrent result: error=%v", err)
+				if submitted && err != nil {
+					// A timeout/rejection may follow partial acceptance. Do not
+					// submit anything else until a later fresh cycle reconciles it.
+					return fmt.Errorf("brush submission failed; stop to preserve uncertain client reservations: %w", err)
+				}
 				if err == nil {
 					pendingAdditions[tinfo.InfoHash] = tinfo.Size
-					addedRootDirs[tinfo.RootDir] = true
+					pendingSites[tinfo.InfoHash] = sitename
+					for _, root := range tinfo.RootFiles() {
+						addedRootDirs[root] = true
+					}
 					cntAddTorrents++
 				}
 				if noadd {
@@ -474,6 +619,7 @@ siteLoop:
 			}
 		}
 
+		completedCycles++
 		if len(result.AddTorrents) > 0 {
 			cntSuccessSite++
 		} else {
@@ -495,7 +641,7 @@ siteLoop:
 			break
 		}
 		if i < len(sitenames)-1 && (len(result.AddTorrents) > 0 || len(result.ModifyTorrents) > 0 ||
-			len(result.DeleteTorrents) > 0 || len(result.StallTorrents) > 0) {
+			len(result.DeleteTorrents) > 0 || len(result.PauseTorrents) > 0 || len(result.StallTorrents) > 0) {
 			clientInstance.PurgeCache()
 			util.Sleep(3)
 		}
@@ -503,7 +649,7 @@ siteLoop:
 
 	fmt.Printf("Finish brushing %d sites: successSites=%d, skipSites=%d; Added / Deleted torrents: %d / %d\n",
 		len(sitenames), cntSuccessSite, cntSkipSite, cntAddTorrents, cntDeleteTorrents)
-	if cntSuccessSite == 0 {
+	if cntSuccessSite == 0 && !(options.AllowIdle && completedCycles > 0) {
 		return fmt.Errorf("no sites successed")
 	}
 	return nil
@@ -545,7 +691,9 @@ func refreshBrushAdditionSpace(clientInstance client.Client, pending map[string]
 		return nil, nil, 0, err
 	}
 	for _, torrent := range torrents {
-		if torrent != nil {
+		if torrent != nil && pending[torrent.InfoHash] > 0 &&
+			torrent.Size == pending[torrent.InfoHash] && torrent.SizeTotal == torrent.Size &&
+			torrent.SizeCompleted >= 0 && torrent.SizeCompleted <= torrent.Size {
 			delete(pending, torrent.InfoHash)
 		}
 	}

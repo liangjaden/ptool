@@ -147,6 +147,10 @@ func TestGenericPlanPoolOwnershipIsSiteSpecific(t *testing.T) {
 	s.Torrents = []*client.Torrent{
 		{Category: client.AssessmentCategoryPrefix + s.SiteName, Size: 200 << 20, SizeTotal: 200 << 20,
 			SizeCompleted: 200 << 20, Meta: map[string]int64{"id": 90, "astart": s.Assessment.StartsAt}},
+		// A cross-seed task for the same site is not assessment-owned merely
+		// because it carries the site association tag.
+		{Category: "_iyuu", Tags: []string{"_xseed", "site:" + s.SiteName}, Size: 300 << 20, SizeTotal: 300 << 20,
+			SizeCompleted: 300 << 20},
 		// An unrelated NicePT tracker must not silently join every site's pool.
 		{Category: "manual", TrackerDomain: "tracker.nicept.net", TrackerBaseDomain: "nicept.net"},
 		// Post-assessment ordinary work keeps its own brush lifecycle.

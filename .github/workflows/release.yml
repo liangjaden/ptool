@@ -6,7 +6,11 @@ on:
       - "v*"
 
 jobs:
+  verify:
+    uses: ./.github/workflows/go.yml
+
   release:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write

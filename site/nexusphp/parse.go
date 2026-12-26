@@ -78,7 +78,9 @@ func parseTorrents(doc *goquery.Document, option *TorrentsParserOption,
 	globalDiscountEndTime := int64(0)
 	globalDiscountLabels := doc.Find("p,h1,h2,span,b,i,a").FilterFunction(func(i int, s *goquery.Selection) bool {
 		txt := util.DomRemovedSpecialCharsTextPreservingTime(s)
-		re := regexp.MustCompile(`(全站|全局)\s*(?P<free>\dX Free|Free|免费|优惠)\s*生效`)
+		// NexusPHP sites commonly render the global promotion as
+		// "全站 [Free] 生效中"; accept the decorative brackets as well.
+		re := regexp.MustCompile(`(全站|全局)\s*[\[【]?\s*(?P<free>\dX Free|Free|免费|优惠)\s*[\]】]?\s*生效`)
 		if matches := re.FindStringSubmatch(txt); matches != nil {
 			discountText := strings.ToLower(matches[re.SubexpIndex("free")])
 			if strings.Contains(discountText, "free") || strings.Contains(discountText, "免费") {
@@ -210,14 +212,17 @@ func parseTorrents(doc *goquery.Document, option *TorrentsParserOption,
 			headerEl = el.Prev()
 		}
 		if headerEl.Length() == 0 {
-			err = fmt.Errorf("cann't find headerEl")
-			return
+			// Some NexusPHP themes omit the listing header on paginated
+			// result pages. Row-local fallbacks below still recover identity,
+			// size, and activity fields.
+			log.Debugf("nptr: listing header missing, using row-local fallbacks")
+		} else {
+			log.Tracef("nptr: header node=%v, id=%v, class=%v\n",
+				headerEl.Get(0),
+				headerEl.AttrOr("id", ""),
+				headerEl.AttrOr("class", ""),
+			)
 		}
-		log.Tracef("nptr: header node=%v, id=%v, class=%v\n",
-			headerEl.Get(0),
-			headerEl.AttrOr("id", ""),
-			headerEl.AttrOr("class", ""),
-		)
 	}
 	for headerEl != nil && headerEl.Children().Length() == 1 {
 		headerEl = headerEl.Children()
@@ -291,6 +296,7 @@ func parseTorrents(doc *goquery.Document, option *TorrentsParserOption,
 		discountEndTime := int64(-1)
 		isActive := false
 		isCurrentActive := false
+		activityState := ""
 		paid := false
 		neutral := false
 		processValueRegexp := regexp.MustCompile(`\d+(\.\d+)?%`)
@@ -422,54 +428,54 @@ func parseTorrents(doc *goquery.Document, option *TorrentsParserOption,
 			}
 		}
 		zeroSeederLeechers := seeders == 0 && leechers == 0
-        if (fieldColumIndex["seeders"] == -1 || zeroSeederLeechers) && option.selectorTorrentSeeders != "" {
-            txt := util.DomSelectorText(s, option.selectorTorrentSeeders)
-            if txt == "" {
-                txt = util.DomSelectorText(s.Parent(), option.selectorTorrentSeeders)
-            }
-            seeders = util.ParseInt(txt)
-        }
-        // Fallback: common NexusPHP link patterns (works for pages like rescue.php)
-        if (fieldColumIndex["seeders"] == -1 || zeroSeederLeechers) && seeders == 0 {
-            if s.Find(`a[href*="seeders"]`).Length() > 0 {
-                seeders = util.ParseInt(util.DomSelectorText(s, `a[href*="seeders"]`))
-            }
-        }
-        // Fallback: common class names containing "seeders"
-        if (fieldColumIndex["seeders"] == -1 || zeroSeederLeechers) && seeders == 0 {
-            if s.Find(`.torrent-info-text-seeders, [class*="seeders"]`).Length() > 0 {
-                seeders = util.ParseInt(util.DomSelectorText(s, `.torrent-info-text-seeders, [class*="seeders"]`))
-            }
-        }
-        if (fieldColumIndex["leechers"] == -1 || zeroSeederLeechers) && option.selectorTorrentLeechers != "" {
-            txt := util.DomSelectorText(s, option.selectorTorrentLeechers)
-            if txt == "" {
-                txt = util.DomSelectorText(s.Parent(), option.selectorTorrentLeechers)
-            }
-            leechers = util.ParseInt(txt)
-        }
-        if (fieldColumIndex["leechers"] == -1 || zeroSeederLeechers) && leechers == 0 {
-            if s.Find(`a[href*="leechers"]`).Length() > 0 {
-                leechers = util.ParseInt(util.DomSelectorText(s, `a[href*="leechers"]`))
-            }
-        }
-        if (fieldColumIndex["leechers"] == -1 || zeroSeederLeechers) && leechers == 0 {
-            if s.Find(`.torrent-info-text-leechers, [class*="leechers"]`).Length() > 0 {
-                leechers = util.ParseInt(util.DomSelectorText(s, `.torrent-info-text-leechers, [class*="leechers"]`))
-            }
-        }
+		if (fieldColumIndex["seeders"] == -1 || zeroSeederLeechers) && option.selectorTorrentSeeders != "" {
+			txt := util.DomSelectorText(s, option.selectorTorrentSeeders)
+			if txt == "" {
+				txt = util.DomSelectorText(s.Parent(), option.selectorTorrentSeeders)
+			}
+			seeders = util.ParseInt(txt)
+		}
+		// Fallback: common NexusPHP link patterns (works for pages like rescue.php)
+		if (fieldColumIndex["seeders"] == -1 || zeroSeederLeechers) && seeders == 0 {
+			if s.Find(`a[href*="seeders"]`).Length() > 0 {
+				seeders = util.ParseInt(util.DomSelectorText(s, `a[href*="seeders"]`))
+			}
+		}
+		// Fallback: common class names containing "seeders"
+		if (fieldColumIndex["seeders"] == -1 || zeroSeederLeechers) && seeders == 0 {
+			if s.Find(`.torrent-info-text-seeders, [class*="seeders"]`).Length() > 0 {
+				seeders = util.ParseInt(util.DomSelectorText(s, `.torrent-info-text-seeders, [class*="seeders"]`))
+			}
+		}
+		if (fieldColumIndex["leechers"] == -1 || zeroSeederLeechers) && option.selectorTorrentLeechers != "" {
+			txt := util.DomSelectorText(s, option.selectorTorrentLeechers)
+			if txt == "" {
+				txt = util.DomSelectorText(s.Parent(), option.selectorTorrentLeechers)
+			}
+			leechers = util.ParseInt(txt)
+		}
+		if (fieldColumIndex["leechers"] == -1 || zeroSeederLeechers) && leechers == 0 {
+			if s.Find(`a[href*="leechers"]`).Length() > 0 {
+				leechers = util.ParseInt(util.DomSelectorText(s, `a[href*="leechers"]`))
+			}
+		}
+		if (fieldColumIndex["leechers"] == -1 || zeroSeederLeechers) && leechers == 0 {
+			if s.Find(`.torrent-info-text-leechers, [class*="leechers"]`).Length() > 0 {
+				leechers = util.ParseInt(util.DomSelectorText(s, `.torrent-info-text-leechers, [class*="leechers"]`))
+			}
+		}
 		if fieldColumIndex["snatched"] == -1 && option.selectorTorrentSnatched != "" {
 			snatched = util.ParseInt(util.DomSelectorText(s, option.selectorTorrentSnatched))
 		}
-        if (fieldColumIndex["size"] == -1 || size <= 0) && option.selectorTorrentSize != "" {
-            txt := util.DomSelectorText(s, option.selectorTorrentSize)
-            if txt == "" {
-                txt = util.DomSelectorText(s.Parent(), option.selectorTorrentSize)
-            }
-            size, _ = util.RAMInBytes(txt)
-        }
+		if (fieldColumIndex["size"] == -1 || size <= 0) && option.selectorTorrentSize != "" {
+			txt := util.DomSelectorText(s, option.selectorTorrentSize)
+			if txt == "" {
+				txt = util.DomSelectorText(s.Parent(), option.selectorTorrentSize)
+			}
+			size, _ = util.RAMInBytes(txt)
+		}
 		// Fallback: try to extract first size-like token from block text
-		if (fieldColumIndex["size"] == -1 || size <= 0) {
+		if fieldColumIndex["size"] == -1 || size <= 0 {
 			// Match tokens like "6.73 GB", "196.73 GiB", "1.2TB"
 			sizeValueRegexp := regexp.MustCompile(`(?i)\b\d+(?:\.\d+)?\s*(?:[KMGTP]i?B)\b`)
 			if m := sizeValueRegexp.FindString(text); m != "" {
@@ -505,6 +511,17 @@ func parseTorrents(doc *goquery.Document, option *TorrentsParserOption,
 		} else if option.selectorTorrentNoTraffic != "" && s.Find(option.selectorTorrentNoTraffic).Length() > 0 {
 			downloadMultiplier = 0
 			uploadMultiplier = 0
+		}
+		// Keep the explicit site state separate from the historical active flags:
+		// uploading does not prove seeding, and conflicting markers prove neither.
+		for _, state := range []string{"seeding", "leeching", "downloading", "uploading", "inactivity"} {
+			if s.Find(`*[title^="`+state+`"]`).Length() > 0 {
+				if activityState != "" {
+					activityState = ""
+					break
+				}
+				activityState = state
+			}
 		}
 		if s.Find(`*[title^="seeding"],*[title^="leeching"],*[title^="downloading"],*[title^="uploading"]`).Length() > 0 {
 			isActive = true
@@ -555,6 +572,7 @@ func parseTorrents(doc *goquery.Document, option *TorrentsParserOption,
 				DiscountEndTime:    discountEndTime,
 				IsActive:           isActive,
 				IsCurrentActive:    isCurrentActive,
+				ActivityState:      activityState,
 				Paid:               paid,
 				Neutral:            neutral,
 				Tags:               tags,

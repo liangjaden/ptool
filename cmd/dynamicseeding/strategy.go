@@ -37,6 +37,7 @@ const MIN_SEEDERS = 3
 // client torrent params
 const MIN_SIZE = 10 * 1024 * 1024 * 1024 // minimal dynamicSeedingSize required. 10GiB
 const NEW_TORRENT_TIMESPAN = 3600
+
 // default fallback when per-site config is not set or invalid
 const DEFAULT_MAX_PARALLEL_DOWNLOAD = 3
 const INACTIVITY_TIMESPAN = 3600 * 3 // If incomplete torrent has no activity for enough time, abort.
@@ -77,8 +78,8 @@ func (result *Result) Print(output io.Writer) {
 }
 
 func doDynamicSeeding(clientInstance client.Client, siteInstance site.Site, ignores []string) (
-    result *Result, err error) {
-    timestamp := util.Now()
+	result *Result, err error) {
+	timestamp := util.Now()
 	if siteInstance.GetSiteConfig().DynamicSeedingSizeValue <= MIN_SIZE {
 		return nil, fmt.Errorf("dynamicSeedingSize insufficient. Current value: %s. At least %s is required",
 			util.BytesSizeAround(float64(siteInstance.GetSiteConfig().DynamicSeedingSizeValue)),
@@ -99,7 +100,7 @@ func doDynamicSeeding(clientInstance client.Client, siteInstance site.Site, igno
 		Size:      siteInstance.GetSiteConfig().DynamicSeedingSizeValue,
 		AddTorrentsOption: &client.TorrentOption{
 			Category: dynamicSeedingCat,
-			Tags:     []string{dynamicSeedingTag},
+			Tags:     []string{dynamicSeedingTag, client.DynamicOfficialTag},
 		},
 	}
 	if clientStatus.NoAdd {
@@ -137,7 +138,7 @@ func doDynamicSeeding(clientInstance client.Client, siteInstance site.Site, igno
 	// triage for client torrents
 	clientTorrentsMap := map[string]*client.Torrent{}
 	// Torrents that are excluded from dynamic seeding deciding stragety.
-	// These torrents will neither be counted nor be touched.
+	// These torrents consume pool capacity, but will not be touched.
 	var otherTorrents []string
 	var invalidTorrents []string // invalid tracker (may be deleted)
 	var stalledTorrents []string // incomplete and no activity for enough time, safe to delete.
@@ -166,7 +167,7 @@ func doDynamicSeeding(clientInstance client.Client, siteInstance site.Site, igno
 				trackerStatus = TRACKER_OK
 			}
 		}
-		if torrent.HasTag(config.TORRENT_NODEL_TAG) {
+		if torrent.IsBrushProtected() {
 			protectedTorrents = append(protectedTorrents, torrent.InfoHash)
 			statistics.UpdateClientTorrent(common.TORRENT_SUCCESS, torrent)
 		} else if !torrent.IsComplete() {
@@ -202,19 +203,23 @@ func doDynamicSeeding(clientInstance client.Client, siteInstance site.Site, igno
 			statistics.UpdateClientTorrent(common.TORRENT_SUCCESS, torrent)
 		}
 	}
-    // Resolve per-site max parallel downloading limit (fallback to default if <= 0)
-    maxParallel := int(siteInstance.GetSiteConfig().DynamicSeedingMaxDownloadingTorrents)
-    if maxParallel <= 0 {
-        maxParallel = DEFAULT_MAX_PARALLEL_DOWNLOAD
-    }
-    availableSlots := maxParallel - len(downloadingTorrents)
-	availableSpace := siteInstance.GetSiteConfig().DynamicSeedingSizeValue - statistics.SuccessSize
-	if !clientStatus.NoDel {
-		availableSpace += statistics.FailureSize
+	// Resolve per-site max parallel downloading limit (fallback to default if <= 0)
+	maxParallel := int(siteInstance.GetSiteConfig().DynamicSeedingMaxDownloadingTorrents)
+	if maxParallel <= 0 {
+		maxParallel = DEFAULT_MAX_PARALLEL_DOWNLOAD
 	}
-	if statistics.SuccessSize+statistics.FailureSize > siteInstance.GetSiteConfig().DynamicSeedingSizeValue {
-		result.OverflowSpace = statistics.SuccessSize + statistics.FailureSize -
-			siteInstance.GetSiteConfig().DynamicSeedingSizeValue
+	poolSize, unfinishedCount := common.SeedingPoolUsage(clientTorrents, dynamicSeedingCat)
+	availableSlots := maxParallel - unfinishedCount
+	availableSpace := siteInstance.GetSiteConfig().DynamicSeedingSizeValue - poolSize
+	if !clientStatus.NoDel {
+		for _, hashes := range [][]string{invalidTorrents, stalledTorrents, safeTorrents, normalTorrents} {
+			for _, hash := range hashes {
+				availableSpace += clientTorrentsMap[hash].Size
+			}
+		}
+	}
+	if poolSize > siteInstance.GetSiteConfig().DynamicSeedingSizeValue {
+		result.OverflowSpace = poolSize - siteInstance.GetSiteConfig().DynamicSeedingSizeValue
 	}
 	result.Log += fmt.Sprintf("Client torrents: others %d / invalid %d / stalled %d / downloading %d / safe %d "+
 		"/ normal %d / protected %d / unknown %d\n", len(otherTorrents), len(invalidTorrents), len(stalledTorrents),
@@ -225,10 +230,10 @@ func doDynamicSeeding(clientInstance client.Client, siteInstance site.Site, igno
 		util.BytesSizeAround(float64(statistics.FailureSize)),
 		util.BytesSizeAround(float64(availableSpace)))
 
-    if len(downloadingTorrents) >= maxParallel {
-        result.Msg = "Already currently downloading enough torrents. Exit"
-        return
-    }
+	if unfinishedCount >= maxParallel {
+		result.Msg = "Unfinished seeding task limit reached (including paused and protected tasks). Exit"
+		return
+	}
 	if availableSpace < min(siteInstance.GetSiteConfig().DynamicSeedingSizeValue/10, MIN_SIZE) {
 		result.Msg = "Insufficient dynamic seeding storage space in client. Exit"
 		return
@@ -270,7 +275,7 @@ site_outer:
 				continue
 			}
 			if torrent.DiscountEndTime > 0 {
-                estimateDownloadTime := torrent.Size / downloadingSpeedLimit / int64(maxParallel)
+				estimateDownloadTime := torrent.Size / downloadingSpeedLimit / int64(maxParallel)
 				remainFreeTime := torrent.DiscountEndTime - timestamp
 				if remainFreeTime <= max(estimateDownloadTime/2, MIN_FREE_REMAINING_TIME) {
 					continue
@@ -287,6 +292,9 @@ site_outer:
 			}
 			siteTorrents = append(siteTorrents, torrent)
 			siteTorrentsSize += torrent.Size
+			if len(siteTorrents) >= availableSlots {
+				break site_outer
+			}
 		}
 		if len(siteTorrents) >= availableSlots {
 			break
@@ -303,8 +311,7 @@ site_outer:
 	fmt.Fprintf(os.Stderr, "site candidate torrents:\n")
 	site.PrintTorrents(os.Stderr, siteTorrents, "", timestamp, false, false, nil)
 
-	availableSpace = siteInstance.GetSiteConfig().DynamicSeedingSizeValue -
-		statistics.SuccessSize - statistics.FailureSize
+	availableSpace = siteInstance.GetSiteConfig().DynamicSeedingSizeValue - poolSize
 	for _, torrent := range siteTorrents {
 		var deleteTorrents []string
 		var log string
@@ -349,4 +356,23 @@ site_outer:
 	}
 
 	return
+}
+
+func canReclaimDynamicTorrent(current *client.Torrent, candidate *site.Torrent, now int64, cfg *config.SiteConfigStruct) bool {
+	if current == nil || cfg == nil || current.State == "paused" || current.State == "checking" {
+		return false
+	}
+	if !current.IsComplete() {
+		return current.ActivityTime > 0 && now-current.ActivityTime >= INACTIVITY_TIMESPAN
+	}
+	if current.State != "seeding" || current.Ctime <= 0 || now-current.Ctime < MIN_SEEDING_TIME {
+		return false
+	}
+	minSeeders := util.FirstNonZeroIntegerArg(cfg.DynamicSeedingMinSeeders, MIN_SEEDERS)
+	maxSeeders := util.FirstNonZeroIntegerArg(cfg.DynamicSeedingMaxSeeders, MAX_SEEDERS)
+	replaceSeeders := util.FirstNonZeroIntegerArg(cfg.DynamicSeedingReplaceSeeders, MIN_REPLACE_SEEDERS_DIFF)
+	if current.Seeders <= minSeeders {
+		return false
+	}
+	return current.Seeders > maxSeeders || candidate != nil && candidate.Seeders > 0 && current.Seeders-candidate.Seeders >= replaceSeeders
 }

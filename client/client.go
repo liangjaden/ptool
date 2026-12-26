@@ -51,12 +51,13 @@ type Torrent struct {
 	TrackerDomain      string // e.g. tracker.m-team.cc
 	TrackerBaseDomain  string // e.g. m-team.cc
 	Tracker            string
-	State              string // simplified state: seeding|downloading|completed|paused|checking|error|unknown
-	LowLevelState      string // original state value returned by bt client
-	Atime              int64  // timestamp torrent added
-	Ctime              int64  // timestamp torrent completed. <=0 if not completed.
-	SeedingTime        int64  // accumulated client seeding time in seconds; not a site's H&R verdict
-	ActivityTime       int64  // timestamp of torrent latest activity (a chunk being downloaded / uploaded)
+	State              string         // simplified state: seeding|downloading|completed|paused|checking|error|unknown
+	LowLevelState      string         // original state value returned by bt client
+	Atime              int64          // timestamp torrent added
+	Ctime              int64          // timestamp torrent completed. <=0 if not completed.
+	SeedingTime        int64          // accumulated client seeding time in seconds; not a site's H&R verdict
+	SeedingLimits      *SeedingLimits // nil when the adapter cannot verify all stopping limits
+	ActivityTime       int64          // timestamp of torrent latest activity (a chunk being downloaded / uploaded)
 	Category           string
 	SavePath           string
 	ContentPath        string
@@ -299,6 +300,7 @@ func CreateClient(name string) (Client, error) {
 	}
 	clientInstance, err := regInfo.Creator(name, clientConfig, config.Get())
 	if err == nil {
+		bindContext(clientInstance)
 		clients[name] = clientInstance
 	}
 	return clientInstance, err

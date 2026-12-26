@@ -1,0 +1,13 @@
+[Unit]
+Description=ptool IYUU cycle
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+WorkingDirectory=/root
+UMask=0077
+Nice=10
+ExecStart=/usr/bin/python3 /usr/local/bin/ptool-iyuu-status cycle
+TimeoutStartSec=infinity
+NoNewPrivileges=true

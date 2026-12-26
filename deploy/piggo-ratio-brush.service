@@ -1,0 +1,11 @@
+[Unit]
+Description=Piggo API brushing with account ratio budget and pending HR retention
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/ptool-piggo-ratio --config /root/.config/ptool/ptool.toml -v --timeout 20 brush local piggo --max-sites 1
+TimeoutStartSec=4min
+Restart=no

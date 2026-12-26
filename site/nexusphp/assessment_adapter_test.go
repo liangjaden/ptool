@@ -128,8 +128,8 @@ func TestNicePTReportedVerdictMustPassBeforeBrushTransition(t *testing.T) {
 		t.Fatal("numeric targets must not override the site's pending or failed verdict for brush transition")
 	}
 	a, err = parseAssessment(assessmentTestDoc(t, assessmentSimplifiedFixture), nil, 123)
-	if err != nil || !a.ReadyForBrush(a.EndsAt) || a.ReadyForBrush(a.EndsAt-1) {
-		t.Fatalf("passing site verdict and deadline should unlock only together: %v", err)
+	if err != nil || a.ReadyForBrush(a.EndsAt+86400) || a.ReadyForBrush(a.EndsAt-1) {
+		t.Fatalf("numeric passing alone must not bypass the delayed completion recheck: %v", err)
 	}
 }
 

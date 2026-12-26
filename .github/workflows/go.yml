@@ -4,6 +4,7 @@
 name: Go
 
 on:
+  workflow_call:
   push:
     branches: [ "master" ]
   pull_request:
@@ -13,11 +14,13 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
 
     - name: Set up Go
-      uses: actions/setup-go@v3
+      uses: actions/setup-go@v5
       with:
         go-version-file: go.mod
         cache: true
@@ -26,9 +29,16 @@ jobs:
       run: |
         go env
         go mod tidy
+        git diff --exit-code -- go.mod go.sum
 
     - name: Build
       run: go build -v ./...
 
     - name: Test
       run: go test -v ./...
+
+    - name: Vet
+      run: go vet ./...
+
+    - name: Check deployment protections
+      run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy -p 'test_*.py' -v

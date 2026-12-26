@@ -108,7 +108,7 @@ func protectionScenarios() []protectionScenario {
 			f.siteOpts.SiteQuotaLimit = torrent.Size
 			f.sites = []*site.Torrent{testSiteTorrent("new", testGiB)}
 		}},
-		{"discount ending", "stall", func(f *decisionFixture, torrent *client.Torrent) {
+		{"discount ending", "pause", func(f *decisionFixture, torrent *client.Torrent) {
 			torrent.State, torrent.Ctime, torrent.SizeCompleted = "downloading", 0, testGiB
 			torrent.Meta["dcet"] = testNow + 60
 		}},
@@ -142,6 +142,12 @@ func hasOperation(result *AlgorithmResult, operation, hash string) bool {
 	switch operation {
 	case "delete":
 		for _, op := range result.DeleteTorrents {
+			if op.InfoHash == hash {
+				return true
+			}
+		}
+	case "pause":
+		for _, op := range result.PauseTorrents {
 			if op.InfoHash == hash {
 				return true
 			}
@@ -186,7 +192,7 @@ func TestDecideProtectedTorrentsAreUntouched(t *testing.T) {
 					}
 					continue
 				}
-				for _, operation := range []string{"delete", "stall", "modify", "resume"} {
+				for _, operation := range []string{"delete", "pause", "stall", "modify", "resume"} {
 					if hasOperation(result, operation, torrent.InfoHash) {
 						t.Errorf("protected torrent received %s", operation)
 					}

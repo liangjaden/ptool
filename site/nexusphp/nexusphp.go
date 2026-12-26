@@ -1,6 +1,7 @@
 package nexusphp
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -122,12 +123,27 @@ func (npclient *Site) GetDefaultHttpHeaders() [][]string {
 	return npclient.HttpHeaders
 }
 
+// SetContext binds subsequent requests, including isolated Iloli reads, to the
+// command lifetime. Call before starting requests, not while rebinding a live
+// session. Cancellation is carried by the context rather than a worker goroutine.
+func (npclient *Site) SetContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if npclient != nil && npclient.HttpClient != nil {
+		npclient.HttpClient.SetContext(ctx)
+	}
+}
+
 func (npclient *Site) PurgeCache() {
 	npclient.datatime = 0
 	npclient.latestTorrents = nil
 	npclient.extraTorrents = nil
 	npclient.siteStatus = nil
 	npclient.cuhash = ""
+	npclient.passkey = ""
+	npclient.digitHashPasskey = ""
+	npclient.dlExtraParamsErr = nil
 }
 
 func (npclient *Site) GetName() string {
@@ -226,14 +242,13 @@ func (npclient *Site) DownloadTorrentById(id string) ([]byte, string, error) {
 			npclient.sync()
 			if npclient.passkey != "" {
 				passkey = npclient.passkey
-				log.Infof(`Found site passkey. Add the passkey = "%s" line to site config block of ptool.toml `+
-					`to speed up the next visit`, passkey)
+				log.Info("Found site passkey; cached for this site instance")
 			} else {
 				npclient.dlExtraParamsErr = fmt.Errorf("no passkey parsed")
 			}
 		}
 		if passkey != "" {
-			torrentUrl = util.AppendUrlQueryString(torrentUrl, "passkey="+npclient.passkey)
+			torrentUrl = util.AppendUrlQueryString(torrentUrl, url.Values{"passkey": {passkey}}.Encode())
 		} else {
 			log.Warnf("Failed to get site passkey. torrent download may fail")
 		}
@@ -249,8 +264,7 @@ func (npclient *Site) DownloadTorrentById(id string) ([]byte, string, error) {
 				log.Warnf("Failed to get site passkey. torrent download may fail")
 			} else {
 				passkey = npclient.digitHashPasskey
-				log.Infof(`Found site passkey. Add the passkey = "%s" line to site config block of ptool.toml `+
-					`to speed up the next visit`, passkey)
+				log.Info("Found site passkey; cached for this site instance")
 			}
 		}
 		if passkey != "" {
@@ -446,12 +460,12 @@ labelLastPage:
 			q := urlObj.Query()
 			if npclient.SiteConfig.UseCuhash {
 				cuhash := q.Get("cuhash")
-				log.Debugf("Update site %s cuhash=%s", npclient.Name, cuhash)
+				log.Debugf("Update site %s cuhash", npclient.Name)
 				npclient.cuhash = cuhash
 			}
 			if npclient.SiteConfig.UsePasskey {
 				passkey := q.Get("passkey")
-				log.Debugf("Update site %s passkey=%s", npclient.Name, passkey)
+				log.Debugf("Update site %s passkey", npclient.Name)
 				npclient.passkey = passkey
 			}
 		}
@@ -483,12 +497,12 @@ func (npclient *Site) parseTorrentsFromDoc(doc *goquery.Document, datatime int64
 			query := urlObj.Query()
 			if npclient.SiteConfig.UseCuhash {
 				cuhash := query.Get("cuhash")
-				log.Debugf("Update site %s cuhash=%s", npclient.Name, cuhash)
+				log.Debugf("Update site %s cuhash", npclient.Name)
 				npclient.cuhash = cuhash
 			}
 			if npclient.SiteConfig.UsePasskey {
 				passkey := query.Get("passkey")
-				log.Debugf("Update site %s passkey=%s", npclient.Name, passkey)
+				log.Debugf("Update site %s passkey", npclient.Name)
 				npclient.passkey = passkey
 			}
 		}

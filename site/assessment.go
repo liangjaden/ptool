@@ -13,7 +13,36 @@ const (
 	AssessmentRequirementDownload  = "download"
 	AssessmentRequirementSeedHours = "seed_hours"
 	AssessmentRequirementBonus     = "bonus"
+	AssessmentRequirementRatio     = "ratio"
 )
+
+// LifecycleStage describes the global resource-allocation phase for a site.
+// Site adapters remain responsible for the meaning of each requirement.
+type LifecycleStage uint8
+
+const (
+	LifecycleNewcomer LifecycleStage = iota
+	LifecycleCommitment
+	LifecycleRetention
+	LifecyclePostRetentionUpgrade
+	LifecycleOrdinaryUpgrade
+	LifecycleMaintenance
+)
+
+// LifecyclePriority orders stages before site-specific efficiency scoring.
+func (s LifecycleStage) Priority() int { return int(s) }
+
+// TimeConditionPriority gives fixed registration-time conditions precedence
+// over progress conditions that can be accelerated with resources.
+func TimeConditionPriority(timeReached, timeNear bool) int {
+	if timeReached {
+		return 0
+	}
+	if timeNear {
+		return 1
+	}
+	return 2
+}
 
 // AssessmentRequirement records a site-defined target and observed progress.
 // Extra keys can describe requirements that are specific to a site's adapter.
@@ -34,6 +63,14 @@ type Assessment struct {
 	// Absence is appropriate only for adapters whose official numeric contract
 	// defines passing without a separate verdict.
 	ReportedPassed *bool
+	// FinalizedAt records a verified completion review (or a legacy official
+	// notice). ReviewAfter enforces the shared 24h settlement window. It never
+	// invents the missing historical counters or exam dates.
+	FinalizedAt int64
+	// ReviewAfter is the recorded exam end + the common 24h settlement window.
+	ReviewAfter        int64
+	CompletionSource   string
+	HistoricalSnapshot bool
 	// Legacy mirrors remain available to existing four-requirement adapters.
 	// They are authoritative only when Requirements is nil.
 	UploadedRequired   int64
@@ -50,7 +87,19 @@ type Assessment struct {
 // Valid rejects incomplete, ambiguous or invalid snapshots. A non-nil empty
 // Requirements list is invalid, rather than falling back to legacy counters.
 func (assessment *Assessment) Valid() bool {
-	if assessment == nil || assessment.StartsAt <= 0 || assessment.EndsAt <= assessment.StartsAt {
+	if assessment == nil {
+		return false
+	}
+	if assessment.FinalizedAt != 0 {
+		return assessment.FinalizedAt > 0 && assessment.ReviewAfter >= 0 && assessment.UpdatedAt >= assessment.FinalizedAt &&
+			assessment.ReportedPassed != nil && *assessment.ReportedPassed &&
+			assessment.StartsAt == 0 && assessment.EndsAt == 0 && assessment.Requirements == nil &&
+			assessment.UploadedRequired == 0 && assessment.Uploaded == 0 &&
+			assessment.DownloadedRequired == 0 && assessment.Downloaded == 0 &&
+			assessment.SeedHoursRequired == 0 && assessment.SeedHours == 0 &&
+			assessment.BonusRequired == 0 && assessment.Bonus == 0
+	}
+	if assessment.StartsAt <= 0 || assessment.EndsAt <= assessment.StartsAt {
 		return false
 	}
 	requirements := assessment.requirements()
@@ -71,7 +120,7 @@ func (assessment *Assessment) Valid() bool {
 }
 
 func (assessment *Assessment) requirements() []AssessmentRequirement {
-	if assessment == nil {
+	if assessment == nil || assessment.FinalizedAt != 0 {
 		return nil
 	}
 	if assessment.Requirements != nil {
@@ -104,6 +153,9 @@ func (assessment *Assessment) Complete() bool {
 	if !assessment.Valid() {
 		return false
 	}
+	if assessment.FinalizedAt > 0 {
+		return true
+	}
 	if assessment.Requirements == nil {
 		// Preserve exact integer comparisons for older adapters' byte totals.
 		return assessment.Uploaded >= assessment.UploadedRequired &&
@@ -121,8 +173,14 @@ func (assessment *Assessment) Complete() bool {
 // ReadyForBrush gates future ordinary brushing only. It never releases existing
 // torrents' assessment or H&R protection.
 func (assessment *Assessment) ReadyForBrush(now int64) bool {
-	return assessment.Complete() && now >= assessment.EndsAt &&
-		(assessment.ReportedPassed == nil || *assessment.ReportedPassed)
+	if !assessment.Valid() || assessment.FinalizedAt <= 0 {
+		return false
+	}
+	after := assessment.ReviewAfter
+	if after == 0 {
+		after = assessmentReviewAfter(assessment.FinalizedAt)
+	}
+	return now >= assessment.FinalizedAt && now >= after
 }
 
 var ErrAssessmentUnsupported = errors.New("assessment adapter is not supported for this site")
@@ -176,8 +234,9 @@ type AssessmentTrackerMatcher interface {
 	MatchesAssessmentTracker(trackerDomain, trackerBaseDomain string) bool
 }
 
-// AssessmentProvider is optional: unsupported or missing assessments are errors,
-// not evidence that the account has passed its requirements.
+// AssessmentProvider is optional. Adapters use TrackAssessment to combine their
+// authenticated observations with the common persisted deadline/recheck rules.
+// A fetch or parse error is never a BannerAbsent observation.
 type AssessmentProvider interface {
 	GetAssessment() (*Assessment, error)
 }
@@ -231,6 +290,7 @@ const (
 
 // AssessmentFetchError intentionally has no underlying error or string fields.
 type AssessmentFetchError struct {
+	RetryUntil int64
 	Kind       AssessmentFetchFailure
 	HTTPStatus int
 }

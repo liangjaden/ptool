@@ -1,0 +1,11 @@
+[Unit]
+Description=Qingwa combined points, counted downloads and retention ratio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/ptool-qingwa-retention --config /root/.config/ptool/ptool.toml --timeout 20 qingwa-progress local qingwa --apply --max-pages 2 --lock-wait 2m --budget 8m
+TimeoutStartSec=9min
+Restart=no

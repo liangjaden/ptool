@@ -94,6 +94,22 @@ func importsites(cmd *cobra.Command, args []string) error {
 		}
 	}
 	nowStr := util.FormatTime(util.Now())
+	// Use the same connection parameters for validation and the persisted site.
+	// The previous implementation only put these values on the temporary site
+	// instance, so a successful import silently dropped them from ptool.toml.
+	importProxy := config.GetProxy(siteProxy, config.Get().SiteProxy)
+	importImpersonate := siteImpersonate
+	if importImpersonate == "" {
+		importImpersonate = config.Get().SiteImpersonate
+	}
+	importUserAgent := siteUa
+	if importUserAgent == "" {
+		importUserAgent = config.Get().SiteUserAgent
+	}
+	importJa3 := siteJa3
+	if importJa3 == "" {
+		importJa3 = config.Get().SiteJa3
+	}
 	for _, cookiecloudData := range cookiecloudDatas {
 		for _, tplname := range tpl.SITENAMES {
 			if tplExistingFlags[tplname] {
@@ -109,8 +125,10 @@ func importsites(cmd *cobra.Command, args []string) error {
 			}) {
 				continue
 			}
-			newsiteconfig := &config.SiteConfigStruct{Type: tplname, Cookie: cookie, Proxy: siteProxy,
-				Impersonate: siteImpersonate, UserAgent: siteUa, Ja3: siteJa3}
+			newsiteconfig := &config.SiteConfigStruct{Type: tplname, Cookie: cookie, Proxy: importProxy,
+				Impersonate: importImpersonate, UserAgent: importUserAgent, Ja3: importJa3,
+				AssessmentEnabled: true, OnboardingState: config.SiteOnboardingAssessment,
+				OnboardingAt: util.Now()}
 			if !noCheck {
 				siteInstance, err := site.CreateSiteInternal(tplname, newsiteconfig, config.Get())
 				if err != nil {
@@ -144,13 +162,11 @@ func importsites(cmd *cobra.Command, args []string) error {
 				}
 			}
 			log.Infof("Add new site type=%s, name=%s", tplname, sitename)
-			addSites = append(addSites, &config.SiteConfigStruct{
-				Name:   sitename,
-				Type:   tplname,
-				Cookie: cookie,
-				AutoComment: fmt.Sprintf(`imported by "ptool cookiecloud import" at %s from cookiecloud %s`,
-					nowStr, cookiecloudData.Label),
-			})
+			newsiteconfig.Name = sitename
+			newsiteconfig.AutoComment = fmt.Sprintf(
+				`imported by "ptool cookiecloud import" at %s from cookiecloud %s; onboarding=%s`,
+				nowStr, cookiecloudData.Label, config.SiteOnboardingAssessment)
+			addSites = append(addSites, newsiteconfig)
 			tplExistingFlags[tplname] = true
 		}
 	}

@@ -4,9 +4,9 @@ package qbittorrent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -33,6 +34,8 @@ type Client struct {
 	ClientConfig              *config.ClientConfigStruct
 	Config                    *config.ConfigStruct
 	HttpClient                *http.Client
+	requestContext            context.Context
+	controlMajorVersion       int
 	data                      *apiSyncMaindata
 	preferences               *apiPreferences
 	Logined                   bool
@@ -87,39 +90,17 @@ func (qbclient *Client) setTorrentsShareLimits(infoHashes []string, ratioLimit f
 }
 
 func (qbclient *Client) apiPost(apiUrl string, data url.Values) error {
-	resp, err := qbclient.HttpClient.PostForm(qbclient.ClientConfig.Url+apiUrl, data)
-	if err != nil {
-		return err
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if string(body) == "Fails." {
-		return fmt.Errorf("apiPost error: Fails")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("apiPost error: status=%d", resp.StatusCode)
-	}
-	return nil
+	_, err := qbclient.postBytes(apiUrl, "application/x-www-form-urlencoded", strings.NewReader(data.Encode()))
+	return err
 }
 
 func (qbclient *Client) apiRequest(apiPath string, v any) error {
-	resp, err := qbclient.HttpClient.Get(qbclient.ClientConfig.Url + apiPath)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("apiRequest %s response %d status", apiPath, resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := qbclient.readBytes(apiPath)
 	if err != nil {
 		return err
 	}
 	if v != nil {
-		return json.Unmarshal(body, &v)
+		return json.Unmarshal(body, v)
 	} else {
 		return nil
 	}
@@ -142,7 +123,10 @@ func (qbclient *Client) login() error {
 		"username": {username},
 		"password": {password},
 	}
-	err := qbclient.apiPost("api/v2/auth/login", data)
+	body, err := qbclient.requestBytes(http.MethodPost, "api/v2/auth/login", "application/x-www-form-urlencoded", strings.NewReader(data.Encode()))
+	if err == nil && strings.TrimSpace(string(body)) != "Ok." {
+		err = fmt.Errorf("qBittorrent login was not accepted")
+	}
 	if err == nil {
 		qbclient.Logined = true
 	}
@@ -161,6 +145,9 @@ func (qbclient *Client) AddTorrent(torrentContent []byte, option *client.Torrent
 	err := qbclient.login()
 	if err != nil {
 		return fmt.Errorf("login error: %w", err)
+	}
+	if option == nil {
+		option = &client.TorrentOption{}
 	}
 	name := client.GenerateNameWithMeta(option.Name, meta)
 	body := new(bytes.Buffer)
@@ -226,14 +213,9 @@ func (qbclient *Client) AddTorrent(torrentContent []byte, option *client.Torrent
 		}
 	}
 	mp.Close()
-	resp, err := qbclient.HttpClient.Post(qbclient.ClientConfig.Url+"api/v2/torrents/add",
-		mp.FormDataContentType(), body)
+	_, err = qbclient.postBytes("api/v2/torrents/add", mp.FormDataContentType(), body)
 	if err != nil {
 		return fmt.Errorf("add torrent error: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("add torrent error: status=%d", resp.StatusCode)
 	}
 	return err
 }
@@ -249,7 +231,11 @@ func (qbclient *Client) PauseTorrents(infoHashes []string) error {
 	data := url.Values{
 		"hashes": {strings.Join(infoHashes, "|")},
 	}
-	return qbclient.apiPost("api/v2/torrents/pause", data)
+	endpoint, err := qbclient.controlEndpoint(false)
+	if err != nil {
+		return err
+	}
+	return qbclient.apiPost(endpoint, data)
 }
 
 func (qbclient *Client) ResumeTorrents(infoHashes []string) error {
@@ -263,7 +249,11 @@ func (qbclient *Client) ResumeTorrents(infoHashes []string) error {
 	data := url.Values{
 		"hashes": {strings.Join(infoHashes, "|")},
 	}
-	return qbclient.apiPost("api/v2/torrents/resume", data)
+	endpoint, err := qbclient.controlEndpoint(true)
+	if err != nil {
+		return err
+	}
+	return qbclient.apiPost(endpoint, data)
 }
 
 func (qbclient *Client) RecheckTorrents(infoHashes []string) error {
@@ -369,6 +359,14 @@ func (qbclient *Client) RemoveTagsFromAllTorrents(tags []string) error {
 
 func (qbclient *Client) SetAllTorrentsSavePath(savePath string) error {
 	return qbclient.SetTorrentsSavePath([]string{"all"}, savePath)
+}
+
+// XseedNoAdd reads the same global marker as GetStatus without fetching the full library.
+func (qbclient *Client) XseedNoAdd() (bool,error) {
+ tags,err:=qbclient.GetTags()
+ if err!=nil{return true,err}
+ if tags==nil{return true,fmt.Errorf("missing qB tag list")}
+ return slices.Contains(tags,config.NOADD_TAG),nil
 }
 
 func (qbclient *Client) GetTags() ([]string, error) {
@@ -569,7 +567,7 @@ func (qbclient *Client) ModifyTorrent(infoHash string,
 		if len(removeTags) > 0 {
 			data := url.Values{
 				"hashes": {infoHash},
-				"tags":   {strings.Join(addTags, ",")},
+				"tags":   {strings.Join(removeTags, ",")},
 			}
 			err := qbclient.apiPost("api/v2/torrents/removeTags", data)
 			if err != nil {
@@ -623,11 +621,11 @@ func (qbclient *Client) ModifyTorrent(infoHash string,
 
 	if option.Pause {
 		if qbtorrent.CanPause() {
-			qbclient.PauseTorrents([]string{qbtorrent.Hash})
+			return qbclient.PauseTorrents([]string{qbtorrent.Hash})
 		}
 	} else if option.Resume {
 		if qbtorrent.CanResume() {
-			qbclient.ResumeTorrents([]string{qbtorrent.Hash})
+			return qbclient.ResumeTorrents([]string{qbtorrent.Hash})
 		}
 	}
 
@@ -641,6 +639,7 @@ func (qbclient *Client) PurgeCache() {
 	qbclient.unfinishedDownloadingSize = 0
 	qbclient.datatime = 0
 	qbclient.contentPathTorrents = nil
+	qbclient.controlMajorVersion = 0
 }
 
 func (qbclient *Client) Cached() bool {
@@ -674,7 +673,7 @@ func (qbclient *Client) buildDerivative() {
 		qbclient.data.Torrents[hash] = torrent
 		usize := max(int64(0), torrent.Size-torrent.Completed)
 		unfinishedSize += usize
-		if torrent.State != "pausedDL" {
+		if torrent.State != "pausedDL" && torrent.State != "stoppedDL" {
 			unfinishedDownloadingSize += usize
 		}
 		contentPathTorrents[torrent.ContentPath()] = append(contentPathTorrents[torrent.ContentPath()], torrent)
@@ -752,7 +751,7 @@ func (qbclient *Client) setPreferences(preferences map[string]any) error {
 	}
 	// setPreferences qb API expects a "raw" form data (without %XX escapes)
 	dataStr := "json=" + string(data)
-	_, err = qbclient.HttpClient.Post(qbclient.ClientConfig.Url+"api/v2/app/setPreferences",
+	_, err = qbclient.postBytes("api/v2/app/setPreferences",
 		"application/x-www-form-urlencoded", strings.NewReader(dataStr))
 	return err
 }
@@ -898,13 +897,7 @@ func (qbclient *Client) ExportTorrentFile(infoHash string) ([]byte, error) {
 		}
 		log.Debugf("Failed to export qb torrent from file system: %v. Fallback to QB Web API", err)
 	}
-	apiUrl := qbclient.ClientConfig.Url + "api/v2/torrents/export?hash=" + infoHash
-	res, _, err := util.FetchUrl(apiUrl, qbclient.HttpClient, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	return io.ReadAll(res.Body)
+	return qbclient.readBytes("api/v2/torrents/export?hash=" + url.QueryEscape(infoHash))
 }
 
 func (qbclient *Client) GetTorrent(infoHash string) (*client.Torrent, error) {
@@ -917,6 +910,26 @@ func (qbclient *Client) GetTorrent(infoHash string) (*client.Torrent, error) {
 		return nil, nil
 	}
 	return qbtorrent.ToTorrent(), nil
+}
+
+// GetTorrentFresh reads one task without clearing or rebuilding the complete
+// client snapshot. It is intended for bounded confirmation after an add; it
+// cannot substitute for a fresh whole-client space/accounting snapshot.
+func (qbclient *Client) GetTorrentFresh(infoHash string) (*client.Torrent, error) {
+	if infoHash == "" {
+		return nil, fmt.Errorf("missing torrent hash")
+	}
+	var torrents []*apiTorrentInfo
+	if err := qbclient.apiRequest("api/v2/torrents/info?hashes="+url.QueryEscape(infoHash), &torrents); err != nil {
+		return nil, err
+	}
+	if len(torrents) == 0 {
+		return nil, nil // An accepted asynchronous add may not be visible yet.
+	}
+	if len(torrents) != 1 || torrents[0] == nil || !strings.EqualFold(torrents[0].Hash, infoHash) {
+		return nil, fmt.Errorf("qBittorrent returned an unexpected torrent identity")
+	}
+	return torrents[0].ToTorrent(), nil
 }
 
 func (qbclient *Client) GetTorrents(stateFilter string, category string, showAll bool) ([]*client.Torrent, error) {
@@ -949,24 +962,34 @@ func (qbclient *Client) GetTorrents(stateFilter string, category string, showAll
 }
 
 func (qbclient *Client) GetTorrentContents(infoHash string) ([]*client.TorrentContentFile, error) {
+ return qbclient.contentsForMode(infoHash,false)
+}
+
+func (qbclient *Client) contentsForMode(infoHash string, xseed bool) ([]*client.TorrentContentFile, error) {
 	err := qbclient.login()
 	if err != nil {
 		return nil, fmt.Errorf("login error: %w", err)
 	}
-	apiUrl := qbclient.ClientConfig.Url + "api/v2/torrents/files?hash=" + infoHash
+	apiUrl := "api/v2/torrents/files?hash=" + url.QueryEscape(infoHash)
 	var qbTorrentContents []apiTorrentContent
-	err = util.FetchJson(apiUrl, &qbTorrentContents, qbclient.HttpClient, nil)
+	err = qbclient.apiRequest(apiUrl, &qbTorrentContents)
 	if err != nil {
 		return nil, err
 	}
-	torrentContents := []*client.TorrentContentFile{}
+	fallback := false
+ if xseed && needsPieceEvidence(qbTorrentContents) {
+ var states []int
+ if err:=qbclient.apiRequest("api/v2/torrents/pieceStates?hash="+url.QueryEscape(infoHash),&states);err!=nil{return nil,err}
+ fallback=completePieces(qbTorrentContents,states)
+ }
+ torrentContents := []*client.TorrentContentFile{}
 	for _, qbTorrentContent := range qbTorrentContents {
 		torrentContents = append(torrentContents, &client.TorrentContentFile{
 			Index:    qbTorrentContent.Index,
 			Path:     strings.ReplaceAll(qbTorrentContent.Name, `\`, "/"),
 			Size:     qbTorrentContent.Size,
 			Ignored:  qbTorrentContent.Priority == 0,
-			Complete: qbTorrentContent.Is_seed,
+			Complete: fileComplete(qbTorrentContent,xseed,fallback),
 			Progress: qbTorrentContent.Progress,
 		})
 	}
@@ -981,9 +1004,9 @@ func (qbclient *Client) GetTorrentTrackers(infoHash string) (client.TorrentTrack
 	if err != nil {
 		return nil, fmt.Errorf("login error: %w", err)
 	}
-	apiUrl := qbclient.ClientConfig.Url + "api/v2/torrents/trackers?hash=" + infoHash
+	apiUrl := "api/v2/torrents/trackers?hash=" + url.QueryEscape(infoHash)
 	var qbTorrentTrackers []apiTorrentTracker
-	err = util.FetchJson(apiUrl, &qbTorrentTrackers, qbclient.HttpClient, nil)
+	err = qbclient.apiRequest(apiUrl, &qbTorrentTrackers)
 	if err != nil {
 		return nil, err
 	}
@@ -1135,23 +1158,37 @@ func (qbclient *Client) SetFilePriority(infoHash string, fileIndexes []int64, pr
 func (qbclient *Client) Close() {
 	qbclient.PurgeCache()
 	if qbclient.Logined && !qbclient.ClientConfig.QbittorrentNoLogout {
-		qbclient.Logined = false
 		qbclient.apiPost("api/v2/auth/logout", nil)
+		qbclient.Logined = false
 	}
 }
 
-func NewClient(name string, clientConfig *config.ClientConfigStruct, config *config.ConfigStruct) (
+func NewClient(name string, clientConfig *config.ClientConfigStruct, globalConfig *config.ConfigStruct) (
 	client.Client, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
+	// This is a per-request bound, not a deadline for a multi-request command.
+	timeout := 30 * time.Second
+	if config.Timeout > 0 {
+		if config.Timeout > int64((1<<63-1)/time.Second) {
+			return nil, fmt.Errorf("qBittorrent request timeout is too large")
+		}
+		timeout = time.Duration(config.Timeout) * time.Second
+	} else if config.Timeout < 0 {
+		timeout = 0 // explicitly requested infinite wait; context still cancels
+	}
 	client := &Client{
 		Name:         name,
 		ClientConfig: clientConfig,
-		Config:       config,
+		Config:       globalConfig,
 		HttpClient: &http.Client{
-			Jar: jar,
+			Jar:     jar,
+			Timeout: timeout,
+			// Never replay a mutation through an HTTP redirect. API redirects
+			// also must not turn login pages into successful JSON responses.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 	return client, nil

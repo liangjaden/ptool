@@ -70,7 +70,7 @@ func FetchUrl(url string, client *http.Client, header http.Header) (*http.Respon
 	}
 	if res.StatusCode != 200 {
 		defer res.Body.Close()
-		return nil, res.Header, fmt.Errorf("failed to fetch url: status=%d", res.StatusCode)
+		return nil, res.Header, FetchStatusError(res.StatusCode,http.Header(res.Header))
 	}
 	return res, res.Header, nil
 }
@@ -101,7 +101,7 @@ func FetchUrlWithAzuretls(url string, client *azuretls.Session,
 		return nil, nil, fmt.Errorf("failed to fetch url: %w", err)
 	}
 	if res.StatusCode != 200 {
-		return res, http.Header(res.Header), fmt.Errorf("failed to fetch url: status=%d", res.StatusCode)
+		return res, http.Header(res.Header), FetchStatusError(res.StatusCode,http.Header(res.Header))
 	}
 	return res, http.Header(res.Header), nil
 }

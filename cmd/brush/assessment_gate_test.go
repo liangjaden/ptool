@@ -46,11 +46,9 @@ func (s *assessmentBrushGateSite) GetAssessment() (*site.Assessment, error) {
 
 func completedBrushAssessment() *site.Assessment {
 	now := util.Now()
-	return &site.Assessment{
-		StartsAt: now - 7200, EndsAt: now - 3600, UpdatedAt: now,
-		UploadedRequired: 10, Uploaded: 10, DownloadedRequired: 10, Downloaded: 10,
-		SeedHoursRequired: 1, SeedHours: 1, BonusRequired: 1, Bonus: 1,
-	}
+	passed := true
+	return &site.Assessment{FinalizedAt: now - 25*3600, UpdatedAt: now, ReportedPassed: &passed}
+
 }
 
 func TestBrushAssessmentGateLifecycle(t *testing.T) {
@@ -71,7 +69,8 @@ func TestBrushAssessmentGateLifecycle(t *testing.T) {
 			case "passed before deadline":
 				assessment.EndsAt = util.Now() + 3600
 			case "deadline failed":
-				assessment.Bonus = 0
+				denied := false
+				assessment.ReportedPassed = &denied
 			case "ended and passed":
 				want = true
 			case "empty snapshot":

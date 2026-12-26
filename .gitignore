@@ -38,3 +38,9 @@ devtest/
 *.log
 
 dist/
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Runtime lock files
+*-local.lock

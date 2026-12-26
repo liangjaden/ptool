@@ -28,7 +28,6 @@ func init() {
 }
 
 func status(cmd *cobra.Command, args []string) error {
-	log.Tracef("iyuu token: %s", config.Get().IyuuToken)
 	if config.Get().IyuuToken == "" {
 		return fmt.Errorf("you must config iyuuToken in ptool.toml to use iyuu functions")
 	}

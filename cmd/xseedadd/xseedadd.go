@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagan/ptool/client"
 	"github.com/sagan/ptool/cmd"
+	"github.com/sagan/ptool/cmd/common"
 	"github.com/sagan/ptool/config"
 	"github.com/sagan/ptool/constants"
 	"github.com/sagan/ptool/util"
@@ -28,7 +29,10 @@ First arg is client. The following args is the args list.
 For every torrent in the list (the "xseed torrent"), it will try to find the existing target torrent in the client,
 and add this torrent to the client as the corresponding xseed torrent of the target torrent.
 To be qualified as the target torrent, the existing torrent must have the same contents (name & size of files)
-with this xseed torrent, is fullly completed downloaded, and is in seeding state currently.
+with this xseed torrent, is fully downloaded, and is in seeding state currently.
+File names and sizes identify candidates only; new tasks are paused and hash checked.
+They start automatically only when this run observes a full payload check completing;
+otherwise they stay paused with _xseed_pending for inspection in the client.
 If no target torrent for a xseed torrent is found in the client, it will NOT add the xseed torrent to client.
 
 If a torrent of the list already exists in client, it will also be skipped.`, constants.HELP_TORRENT_ARGS),
@@ -57,7 +61,7 @@ func init() {
 			" unless it's name already has that suffix")
 	command.Flags().BoolVarP(&deleteAdded, "delete-added", "", false, "Delete successfully added torrent file")
 	command.Flags().BoolVarP(&addPaused, "add-paused", "", false, "Add xseed torrents to client in paused state")
-	command.Flags().BoolVarP(&check, "check", "", false, "Let client do hash checking when adding xseed torrents")
+	command.Flags().BoolVarP(&check, "check", "", false, "Recheck existing pending xseeds too; new xseeds always require hash checking")
 	command.Flags().BoolVarP(&dryRun, "dry-run", "d", false, "Dry run. Do NOT actually add xseed torrents to client")
 	command.Flags().BoolVarP(&forceLocal, "force-local", "", false, "Force treat all args as local torrent filename")
 	command.Flags().StringVarP(&defaultSite, "site", "", "", "Set default site of torrent url")
@@ -120,9 +124,15 @@ func xseedadd(cmd *cobra.Command, args []string) error {
 			errorCnt++
 			continue
 		}
-		if t, _ := clientInstance.GetTorrent(tinfo.InfoHash); t != nil {
-			fmt.Printf("!%s: already exists in client as %s (%s)\n", torrent, t.InfoHash, t.Name)
+		if t, readErr := client.ReadTorrentFresh(clientInstance, tinfo.InfoHash); readErr != nil {
+			fmt.Printf("X%s: failed to check existing torrent: %v\n", torrent, readErr)
+			errorCnt++
 			continue
+		} else if t != nil {
+			if !check || !t.HasTag(client.XseedPendingTag) {
+				fmt.Printf("!%s: already exists in client as %s (%s)\n", torrent, t.InfoHash, t.Name)
+				continue
+			}
 		}
 		var matchClientTorrent *client.Torrent
 		for _, clientTorrent := range clientTorrents {
@@ -162,10 +172,7 @@ func xseedadd(cmd *cobra.Command, args []string) error {
 				torrent, matchClientTorrent.InfoHash, matchClientTorrent.Name)
 			continue
 		}
-		category := matchClientTorrent.Category
-		if addCategory != "" {
-			category = addCategory
-		}
+
 		tags := []string{config.XSEED_TAG}
 		if sitename != "" {
 			tags = append(tags, client.GenerateTorrentTagFromSite(sitename))
@@ -178,22 +185,30 @@ func xseedadd(cmd *cobra.Command, args []string) error {
 			tags = append(tags, config.PUBLIC_TAG)
 			ratioLmit = config.Get().PublicTorrentRatioLimit
 		}
-		err = clientInstance.AddTorrent(content, &client.TorrentOption{
-			SavePath:     matchClientTorrent.SavePath,
-			Category:     category,
-			Tags:         tags,
-			Pause:        addPaused,
-			SkipChecking: !check,
-			RatioLimit:   ratioLmit,
-		}, nil)
+		execution, err := common.AddXseedSafely(cmd.Context(), clientInstance, common.XseedRequest{
+			ClientName:     clientName,
+			SourceHash:     matchClientTorrent.InfoHash,
+			ExpectedHash:   tinfo.InfoHash,
+			Contents:       content,
+			KeepPaused:     addPaused,
+			RecheckPending: check,
+			Option: &client.TorrentOption{
+				Category:   addCategory,
+				Tags:       tags,
+				RatioLimit: ratioLmit,
+			},
+		})
 		if err != nil {
-			fmt.Printf("X%s: matched with client torrent %s (%s), but failed to add to client: %v\n",
+			fmt.Printf("X%s: matched with client torrent %s (%s), but safe xseed execution stopped: %v\n",
 				torrent, matchClientTorrent.InfoHash, matchClientTorrent.Name, err)
 			errorCnt++
+			if execution.Pending {
+				break
+			}
 		} else {
-			fmt.Printf("✓%s: matched with client torrent %s (%s), added to client, save path: %s\n",
-				torrent, matchClientTorrent.InfoHash, matchClientTorrent.Name, matchClientTorrent.SavePath)
-			if isLocal && torrent != "-" {
+			fmt.Printf("%s: %s (hash %s, source %s)\n", torrent, execution.Message, execution.Hash, matchClientTorrent.InfoHash)
+			// Preserve local recovery metadata while payload verification is pending.
+			if execution.Verified && isLocal && torrent != "-" {
 				if renameAdded && !strings.HasSuffix(torrent, constants.FILENAME_SUFFIX_ADDED) {
 					if err := os.Rename(torrent, util.TrimAnySuffix(torrent,
 						constants.ProcessedFilenameSuffixes...)+constants.FILENAME_SUFFIX_ADDED); err != nil {

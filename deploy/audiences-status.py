@@ -1,0 +1,177 @@
+"""Audiences local qBittorrent adapter. The scheduler delegates site access to ptool only for a refill."""
+import argparse
+import ast
+import json
+import fcntl
+import os
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+CATEGORY = "assessment-audiences"
+TAGS = {"site:audiences", "_retention", "nodel", "audiences-official"}
+TIB = 1 << 40
+
+
+def report(rows):
+    seen = set()
+    size = 0
+    for row in rows:
+        tags = {t.strip() for t in row["tags"].split(",")}
+        if row["category"] != CATEGORY or not TAGS <= tags:
+            continue
+        if row["state"] not in {"uploading", "stalledUP", "forcedUP"} or row["progress"] != 1:
+            continue
+        if urlsplit(row["tracker"]).hostname not in {"t.audiences.me", "tracker.cinefiles.info"}:
+            continue
+        key = row["hash"].lower()
+        if key and key not in seen and row["completed"] >= row["total_size"] > 0:
+            seen.add(key)
+            size += row["total_size"]
+    return dict(local_candidates=len(rows), active_official_tagged=len(seen),
+                active_bytes=size, gap_to_2_TiB_bytes=max(0, 2*TIB-size),
+                site_verified=False)
+
+
+def guard_trial(rows, trial, now, api):
+    for r in rows:
+        if (r["hash"] == trial["hash"] and r["category"] == CATEGORY
+                and TAGS <= set(t.strip() for t in r["tags"].split(","))
+                and now >= trial["free_until"] - 3 * 3600
+                and r["progress"] < 1 and r["amount_left"] > 0
+                and r["state"] in {"downloading", "stalledDL", "queuedDL", "forcedDL"}):
+            api("torrents/stop", {"hashes": r["hash"]})
+
+
+
+def guard_promotions(rows, now, api):
+    prefix = "audiences-free-until-"
+    for row in rows:
+        deadlines = [int(tag[len(prefix):]) for tag in map(str.strip, row["tags"].split(","))
+                     if tag.startswith(prefix) and tag[len(prefix):].isdigit()]
+        if deadlines and "_assessment" in set(map(str.strip, row["tags"].split(","))):
+            guard_trial([row], dict(hash=row["hash"], free_until=min(deadlines)), now, api)
+
+
+def needs_refill(rows, now):
+    pending = [r for r in rows if r["progress"] < 1 or r["amount_left"] > 0]
+    stalled = sum(r["state"] == "stalledDL" and r["dlspeed"] == 0
+                  and "audiences-official" in set(map(str.strip, r["tags"].split(",")))
+                  and r["added_on"] > 0 and now - max(r["added_on"], r["last_activity"]) >= 900
+                  for r in pending)
+    return (len(pending) < min(6, 4 + stalled) and len(rows) < 500
+            and sum(r["amount_left"] for r in pending) + (512 << 20) <= 128 << 30
+            and sum(r["total_size"] for r in rows) + (512 << 20) <= 2151 << 30)
+
+
+def guard_locked(rows, trials, api, path, wait=90):
+    def check(items, action):
+        now = time.time()
+        guard_promotions(items, now, action)
+        for trial in trials:
+            guard_trial(items, trial, now, action)
+
+    # Plan without a lock. Repeat from fresh qB state before any stop.
+    due = []
+    check(rows, lambda _, data: due.append(data))
+    if not due:
+        return rows
+    with path.open("a") as lock:
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise SystemExit("Expiry guard timed out waiting for client-local.lock")
+                time.sleep(.2)
+        current = api("torrents/info", category=CATEGORY)
+        check(current, api)
+        return api("torrents/info", category=CATEGORY)
+
+
+def rate_hold(path, now):
+    if not path.exists():
+        return False
+    rate = json.loads(path.read_text())
+    if rate["since"] <= 0 or rate["until"] < 0:
+        raise ValueError("Invalid Audiences rate state")
+    attempts = sum(t > now - 3600 for t in rate["attempts"])
+    print(f"Audiences metadata attempts last hour={attempts} total={rate['total']} limits={rate['limits']}", flush=True)
+    if rate["until"] > now:
+        end = time.strftime("%F %T %Z", time.localtime(rate["until"]))
+        print(f"Audiences cooldown until {end} ({rate['reason']})", flush=True)
+        return True
+    return False
+
+
+def main():
+    import requests
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--init", action="store_true", help="create missing category and tags")
+    parser.add_argument("--guard-trial", type=Path)
+    parser.add_argument("--schedule", action="store_true")
+    args = parser.parse_args()
+    if args.schedule and (args.init or not args.guard_trial):
+        parser.error("--schedule requires --guard-trial and excludes --init")
+    config = Path("/root/.config/ptool/ptool.toml").read_text()
+    block = config.split("[[clients]]", 1)[1].split("[[", 1)[0]
+    values = {}
+    for line in block.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in ("name", "type", "url", "username", "password"):
+            values[key.strip()] = ast.literal_eval(value.strip())
+    base = values["url"].rstrip("/")
+    if (values["name"], values["type"], base) != ("local", "qbittorrent", "http://localhost:8085"):
+        raise SystemExit("Unexpected local client configuration")
+    with requests.Session() as session:
+        session.trust_env = False
+        session.headers["Referer"] = base + "/"
+
+        def api(path, data=None, **params):
+            res = session.request("GET" if data is None else "POST", base + "/api/v2/" + path,
+                                  params=params, data=data, timeout=(5, 45), allow_redirects=False)
+            if res.status_code != 200:
+                raise SystemExit(f"{path} failed ({res.status_code})")
+            return res.json() if data is None else res.text
+
+        if api("auth/login", dict(username=values["username"], password=values["password"])).strip() != "Ok.":
+            raise SystemExit("Local login failed")
+        try:
+            if args.init:
+                if CATEGORY not in api("torrents/categories"):
+                    api("torrents/createCategory", dict(category=CATEGORY, savePath=""))
+                missing = TAGS.difference(api("torrents/tags"))
+                if missing:
+                    api("torrents/createTags", dict(tags=",".join(sorted(missing))))
+            if CATEGORY not in api("torrents/categories") or TAGS.difference(api("torrents/tags")):
+                raise SystemExit("Missing category or tags")
+            rows = api("torrents/info", category=CATEGORY)
+            if args.guard_trial:
+                trials = json.loads(args.guard_trial.read_text())
+                rows = guard_locked(rows, trials if isinstance(trials, list) else [trials], api,
+                                    Path("/root/.config/ptool/client-local.lock"))
+            result = report(rows)
+            result["incomplete"] = [dict(state=r["state"], downloaded=r["downloaded"],
+                                         uploaded=r["uploaded"], progress=r["progress"],
+                                         tracker_active=bool(r["tracker"])) for r in rows if r["progress"] < 1]
+            print(json.dumps(result), flush=True)
+        finally:
+            api("auth/logout", {})
+    if args.schedule:
+        if rate_hold(Path("/root/.config/ptool/audiences-rate.json"), time.time()):
+            return
+        if not needs_refill(rows, time.time()):
+            print("Local capacity full; skipping assessment and client lock")
+            return
+        binary = "/usr/local/bin/ptool-audiences"
+        os.execv(binary, [binary, "--config", "/root/.config/ptool/ptool.toml",
+                          "assessment", "local", "audiences", "--timeout", "40",
+                          "--max-pages", "1", "--metadata-timeout", "60s",
+                          "--lock-wait", "12m", "--after-assessment", "hold"])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+# Historical standalone schedule; keep disabled when ptool_daemon.sh owns Piggo.
+[Unit]
+Description=Piggo guarded ratio brushing
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

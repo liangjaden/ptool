@@ -80,8 +80,26 @@ type IyuuTorrentInfoHash struct {
 	Info_hash  string `json:"info_hash"`
 }
 
-const IYUU_VERSION = "8.2.0"
-const MAX_INTOHASH_NUMBER = 300 // 单次提交种子info_hash最多300个
+// Both numeric and quoted decimal IDs occur in IYUU responses.
+func (r *IyuuTorrentInfoHash) UnmarshalJSON(b []byte) error {
+	var wire struct {
+		Sid  int64
+		ID   json.Number `json:"torrent_id"`
+		Hash string      `json:"info_hash"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return err
+	}
+	id, err := wire.ID.Int64()
+	if err != nil || id <= 0 {
+		return fmt.Errorf("invalid IYUU torrent_id")
+	}
+	*r = IyuuTorrentInfoHash{Sid: wire.Sid, Torrent_id: id, Info_hash: wire.Hash}
+	return nil
+}
+
+const IYUU_VERSION = "8.3.24"
+const MAX_INTOHASH_NUMBER = 200 // Match IYUUPlus v8.3.24 batch size
 
 // https://doc.iyuu.cn/reference/reseed_index
 func IyuuApiHash(token string, infoHashes []string, sid_sha1 string) (map[string][]IyuuTorrentInfoHash, error) {
@@ -105,7 +123,7 @@ func IyuuApiHash(token string, infoHashes []string, sid_sha1 string) (map[string
 		"hash":      {string(hash)},
 		"sha1":      {util.Sha1(hash)},
 	}
-	resData := &IyuuApiHashResponse{}
+	var resData IyuuApiHashResponse
 	err := util.PostUrlForJson(apiUrl, data, &resData, header, nil)
 	log.Tracef("ApiInfoHash response err=%v", err)
 	if err != nil {
@@ -115,8 +133,14 @@ func IyuuApiHash(token string, infoHashes []string, sid_sha1 string) (map[string
 		return nil, fmt.Errorf("iyuu api error: code=%d, msg=%s", resData.Code, resData.Msg)
 	}
 
+	if resData.Data == nil {
+		return nil, fmt.Errorf("missing IYUU lookup data")
+	}
 	result := map[string][]IyuuTorrentInfoHash{}
 	for infoHash, data := range resData.Data {
+		if data == nil {
+			return nil, fmt.Errorf("null IYUU lookup record")
+		}
 		result[infoHash] = data.Torrent
 	}
 	return result, nil
@@ -135,7 +159,7 @@ func IyuuApiUsersProfile(token string) (data map[string]any, err error) {
 
 // https://doc.iyuu.cn/reference/site_list
 func IyuuApiSites(token string) ([]*IyuuApiSite, error) {
-	var resData *IyuuApiSitesResponse
+	var resData IyuuApiSitesResponse
 	header := http.Header{}
 	header.Set("Token", token)
 	err := util.FetchJson(util.ParseRelativeUrl("/reseed/sites/index",
@@ -156,7 +180,7 @@ func IyuuApiReportExisting(token string, sites []*IyuuApiSite) (string, error) {
 	reportExistingRequest := &IyuuApiReportExistingRequest{
 		SidList: util.Map(sites, func(site *IyuuApiSite) int64 { return site.Id }),
 	}
-	var reportExistingResponse *IyuuApiReportExistingResponse
+	var reportExistingResponse IyuuApiReportExistingResponse
 	err := util.PostAndFetchJson(util.ParseRelativeUrl("/reseed/sites/reportExisting",
 		config.Get().GetIyuuDomain()), reportExistingRequest, &reportExistingResponse, header, nil)
 	if err != nil {
@@ -185,10 +209,9 @@ func IyuuApiBind(token string, site string, sid int64, uid int64, passkey string
 	if err != nil {
 		return nil, err
 	}
-	// 400: 站点：hdhome 用户ID：114053，已被绑定过！绑定的UUID为：78
-	// if resData.Code != 0 {
-	// 	return nil, fmt.Errorf("iyuu api error: code=%d, msg=%s", resData.Code, resData.Msg)
-	// }
+	if resData == nil || resData.Code != 0 {
+		return nil, fmt.Errorf("IYUU binding rejected; check account and token status")
+	}
 	return resData, nil
 }
 
@@ -228,21 +251,76 @@ func (iyuuApiSite IyuuApiSite) ToSite() Site {
 	}
 }
 
-// return iyuuSid => localSiteName map
+func iyuuSiteMatchesLocal(iyuuSite Site, siteConfig *config.SiteConfigStruct) bool {
+	if siteConfig == nil || iyuuSite.Sid <= 0 {
+		return false
+	}
+	// An explicit SID is an ownership assertion. It also prevents an account
+	// with the same URL/name from being selected for another IYUU account.
+	if siteConfig.IyuuSID > 0 {
+		return siteConfig.IyuuSID == iyuuSite.Sid
+	}
+	if siteConfig.Type == "piggo-api" {
+		return iyuuSite.Name == "piggo"
+	}
+	if siteConfig.Url != "" && siteConfig.Url == iyuuSite.Url {
+		return true
+	}
+	regInfo := site.GetConfigSiteReginfo(siteConfig.GetName())
+	return regInfo != nil && (regInfo.Name == iyuuSite.Name || slices.Contains(regInfo.Aliases, iyuuSite.Name))
+}
+
+// ResolveIyuu2LocalSiteMap resolves IYUU account IDs to local site accounts.
+// Automatic URL/name matching is accepted only when it yields one local
+// account. Multiple local accounts require SiteConfigStruct.IyuuSID so a
+// second account can never silently inherit the first account's credentials.
+func ResolveIyuu2LocalSiteMap(iyuuSites []Site,
+	localSites []*config.SiteConfigStruct) (map[int64]string, error) {
+	result := map[int64]string{} // iyuu sid => local site name
+	localToSID := map[string]int64{}
+	for _, iyuuSite := range iyuuSites {
+		if iyuuSite.Sid <= 0 {
+			return nil, fmt.Errorf("invalid IYUU site SID")
+		}
+		var matches []*config.SiteConfigStruct
+		for _, local := range localSites {
+			if iyuuSiteMatchesLocal(iyuuSite, local) {
+				matches = append(matches, local)
+			}
+		}
+		if len(matches) > 1 {
+			names := make([]string, 0, len(matches))
+			for _, local := range matches {
+				names = append(names, local.GetName())
+			}
+			return nil, fmt.Errorf("ambiguous IYUU site SID %d (%s): local accounts %s require iyuuSid", iyuuSite.Sid, iyuuSite.Name, strings.Join(names, ","))
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		local := matches[0]
+		name := local.GetName()
+		if previous, exists := localToSID[name]; exists && previous != iyuuSite.Sid {
+			return nil, fmt.Errorf("local site %s matches multiple IYUU SIDs %d and %d; set iyuuSid explicitly", name, previous, iyuuSite.Sid)
+		}
+		if previous, exists := result[iyuuSite.Sid]; exists && previous != name {
+			return nil, fmt.Errorf("IYUU site SID %d maps to multiple local accounts %s and %s", iyuuSite.Sid, previous, name)
+		}
+		localToSID[name] = iyuuSite.Sid
+		result[iyuuSite.Sid] = name
+	}
+	return result, nil
+}
+
+// GenerateIyuu2LocalSiteMap preserves the historical map-only API for callers
+// that cannot return an error. The xseed path uses ResolveIyuu2LocalSiteMap so
+// an ambiguity fails closed before any client mutation.
 func GenerateIyuu2LocalSiteMap(iyuuSites []Site,
 	localSites []*config.SiteConfigStruct) map[int64]string {
-	iyuu2LocalSiteMap := map[int64]string{} // iyuu sid => local site name
-	for _, iyuuSite := range iyuuSites {
-		localSite := util.FindInSlice(localSites, func(siteConfig *config.SiteConfigStruct) bool {
-			if siteConfig.Url != "" && siteConfig.Url == iyuuSite.Url {
-				return true
-			}
-			regInfo := site.GetConfigSiteReginfo(siteConfig.GetName())
-			return regInfo != nil && (regInfo.Name == iyuuSite.Name || slices.Contains(regInfo.Aliases, iyuuSite.Name))
-		})
-		if localSite != nil {
-			iyuu2LocalSiteMap[iyuuSite.Sid] = (*localSite).GetName()
-		}
+	result, err := ResolveIyuu2LocalSiteMap(iyuuSites, localSites)
+	if err != nil {
+		log.Warnf("IYUU site mapping held: %v", err)
+		return map[int64]string{}
 	}
-	return iyuu2LocalSiteMap
+	return result
 }

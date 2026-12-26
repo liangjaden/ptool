@@ -80,7 +80,7 @@ require (
 
 require (
 	github.com/Noooste/fhttp v1.0.12 // indirect
-	github.com/Noooste/utls v1.3.6 // indirect
+	github.com/Noooste/utls v1.3.6
 	github.com/Noooste/websocket v1.0.3 // indirect
 	github.com/anacrolix/missinggo v1.3.0 // indirect
 	github.com/anacrolix/missinggo/v2 v2.8.0 // indirect

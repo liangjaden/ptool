@@ -1,6 +1,7 @@
 package site
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Noooste/azuretls-client"
@@ -27,6 +28,18 @@ func isolatedSiteSessionCache(t *testing.T) {
 			session.Close()
 		}
 	})
+}
+
+func TestSiteProxyConfigurationErrorDoesNotExposeCredentials(t *testing.T) {
+	isolatedSiteSessionCache(t)
+	_, _, err := CreateSiteHttpClient(&config.SiteConfigStruct{
+		Name: "proxy-failure", Url: "https://example.invalid/",
+		Impersonate: constants.NONE, Ja3: constants.NONE, H2Fingerprint: constants.NONE,
+		Proxy: "http://marker-user:marker-password@%zz", Timeout: 2,
+	}, &config.ConfigStruct{})
+	if err == nil || strings.Contains(err.Error(), "marker-") {
+		t.Fatalf("proxy error must reject invalid settings without credentials: %v", err)
+	}
 }
 
 func cachedTestSiteSession(t *testing.T, name, address string, assessment bool, timeout int64) *azuretls.Session {
@@ -79,12 +92,36 @@ func TestAssessmentSessionCacheReusesSameNameAndAuthority(t *testing.T) {
 	}
 }
 
-func TestOrdinarySessionCacheStillSharesAcrossSites(t *testing.T) {
+func TestOrdinarySessionCacheSeparatesSites(t *testing.T) {
 	isolatedSiteSessionCache(t)
 	first := cachedTestSiteSession(t, "first", "https://first.invalid/", false, 37)
 	second := cachedTestSiteSession(t, "second", "https://second.invalid:8443/", false, 37)
-	if first != second {
-		t.Fatal("ordinary sites with the same connection settings should still share a session")
+	if first == second {
+		t.Fatal("ordinary sites must not share cookie jars or connection pools")
+	}
+}
+
+func TestSiteSessionCacheIncludesCredentialsAndRedirectPolicy(t *testing.T) {
+	isolatedSiteSessionCache(t)
+	cfg := &config.SiteConfigStruct{Name: "account", Url: "https://site.invalid/",
+		Impersonate: constants.NONE, Ja3: constants.NONE, H2Fingerprint: constants.NONE,
+		Proxy: constants.NONE, Timeout: 37, Cookie: "session=old", Passkey: "old-passkey"}
+	first, _, err := CreateSiteHttpClient(cfg, &config.ConfigStruct{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*config.SiteConfigStruct){
+		func(c *config.SiteConfigStruct) { c.Cookie = "session=new" },
+		func(c *config.SiteConfigStruct) { c.Passkey = "new-passkey" },
+		func(c *config.SiteConfigStruct) { c.HttpHeaders = [][]string{{"X-API-Key", "new-api-key"}} },
+		func(c *config.SiteConfigStruct) { c.MaxRedirects = 7 },
+	} {
+		changed := *cfg
+		mutate(&changed)
+		got, _, err := CreateSiteHttpClient(&changed, &config.ConfigStruct{})
+		if err != nil || got == first {
+			t.Fatalf("changed credentials or redirect policy reused old session: %v", err)
+		}
 	}
 }
 

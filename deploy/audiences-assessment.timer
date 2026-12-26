@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Audiences assessment every 5 minutes
+
+[Timer]
+OnCalendar=*-*-* *:02/5:00
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

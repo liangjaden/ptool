@@ -76,6 +76,13 @@ const (
 	DEFAULT_COOKIECLOUD_TIMEOUT                     = DEFAULT_TIMEOUT
 )
 
+const (
+	SiteOnboardingQuarantine  = "quarantine"
+	SiteOnboardingAssessment  = "assessment"
+	SiteOnboardingGrowth      = "growth"
+	SiteOnboardingMaintenance = "maintenance"
+)
+
 type CookiecloudConfigStruct struct {
 	Name     string   `yaml:"name"`
 	Disabled bool     `yaml:"disabled"`
@@ -177,18 +184,33 @@ type SiteConfigStruct struct {
 	Secure                                bool       `yaml:"secure"`   // 访问站点时强制TLS证书安全校验
 	TorrentUploadSpeedLimit               string     `yaml:"torrentUploadSpeedLimit"`
 	GlobalHnR                             bool       `yaml:"globalHnR"`
+	AssessmentUID                         string     `yaml:"assessmentUID"`
 	AssessmentEnabled                     bool       `yaml:"assessmentEnabled"` // opt into assessment lifecycle before normal brushing
 	AssessmentOnly                        bool       `yaml:"assessmentOnly"`    // legacy spelling of assessmentEnabled
-	Timezone                              string     `yaml:"timezone"`
-	BrushTorrentMinSizeLimit              string     `yaml:"brushTorrentMinSizeLimit"`
-	BrushTorrentMaxSizeLimit              string     `yaml:"brushTorrentMaxSizeLimit"`
-	BrushAllowNoneFree                    bool       `yaml:"brushAllowNoneFree"`
-	BrushAllowPaid                        bool       `yaml:"brushAllowPaid"`
-	BrushAllowHr                          bool       `yaml:"brushAllowHr"`
-	BrushAllowZeroSeeders                 bool       `yaml:"brushAllowZeroSeeders"`
-	BrushExcludes                         []string   `yaml:"brushExcludes"`
-	BrushExcludeTags                      []string   `yaml:"brushExcludeTags"`
-	BrushAcceptAnyFree                    bool       `yaml:"brushAcceptAnyFree"`
+	// IyuuSID pins this local account to one explicit IYUU account. It is
+	// required when several local accounts have the same URL or IYUU name.
+	IyuuSID int64 `yaml:"iyuuSid"`
+	// OnboardingState is an operator-visible lifecycle marker. Newly imported
+	// accounts enter assessment and must pass the normal assessment gate before
+	// growth work is allowed. Empty keeps compatibility with existing configs.
+	OnboardingState          string   `yaml:"onboardingState"`
+	OnboardingAt             int64    `yaml:"onboardingAt"`
+	Timezone                 string   `yaml:"timezone"`
+	BrushTorrentMinSizeLimit string   `yaml:"brushTorrentMinSizeLimit"`
+	BrushTorrentMaxSizeLimit string   `yaml:"brushTorrentMaxSizeLimit"`
+	BrushAllowNoneFree       bool     `yaml:"brushAllowNoneFree"`
+	BrushAllowPaid           bool     `yaml:"brushAllowPaid"`
+	BrushAllowHr             bool     `yaml:"brushAllowHr"`
+	BrushAllowZeroSeeders    bool     `yaml:"brushAllowZeroSeeders"`
+	BrushExcludes            []string `yaml:"brushExcludes"`
+	BrushExcludeTags         []string `yaml:"brushExcludeTags"`
+	BrushAcceptAnyFree       bool     `yaml:"brushAcceptAnyFree"`
+	// Explicit API brushing opt-in; independent of new-user assessments.
+	BrushRatioBased             bool    `yaml:"brushRatioBased"`
+	BrushQingwaProgress         bool    `yaml:"brushQingwaProgress"`
+	BrushAccountMinRatio        float64 `yaml:"brushAccountMinRatio"`
+	BrushAccountDownloadReserve string  `yaml:"brushAccountDownloadReserve"`
+	BrushRatioMaxAdds           int64   `yaml:"brushRatioMaxAdds"`
 	// Limit total disk size occupied by this site's brush torrents. Empty => no limit
 	BrushMaxDiskSize string `yaml:"brushMaxDiskSize"`
 
@@ -419,6 +441,8 @@ func UpdateSites(updatesites []*SiteConfigStruct) {
 		return
 	}
 	allsites := Get().Sites
+	siteWriteMu.Lock()
+	defer siteWriteMu.Unlock()
 	ptoolCommentRegex := regexp.MustCompile(`^(.*?)<!--\{ptool\}.*?-->(.*)$`)
 	for _, updatesite := range updatesites {
 		if updatesite.AutoComment != "" {
@@ -436,19 +460,20 @@ func UpdateSites(updatesites []*SiteConfigStruct) {
 			return scs.GetName() == updatesite.GetName()
 		})
 		if index != -1 {
+			before := util.StructToMap(*allsites[index], true, true)
 			util.Assign(allsites[index], updatesite, nil)
+			stageSiteWrite(updatesite.GetName(), before, util.StructToMap(*allsites[index], true, true), false)
 		} else {
 			allsites = append(allsites, updatesite)
+			stageSiteWrite(updatesite.GetName(), nil, util.StructToMap(*updatesite, true, true), true)
 		}
 	}
 	configData.Sites = allsites
 	configData.UpdateSitesDerivative()
 }
 
-// Re-write the whole config file using memory data.
-// Currently, only sites will be overrided.
+// Persist only fields changed by UpdateSites, merging with the latest file.
 // Due to technical limitations, all existing comments will be LOST.
-// For now, new config data will NOT take effect for current ptool process.
 func Set() error {
 	if err := os.MkdirAll(ConfigDir, constants.PERM_DIR); err != nil {
 		return fmt.Errorf("config dir does NOT exists and can not be created: %w", err)
@@ -458,14 +483,16 @@ func Set() error {
 		return err
 	}
 	defer lock.Unlock()
-	sites := Get().Sites
-	newsites := []map[string]any{}
-	for i := range sites {
-		newsite := util.StructToMap(*sites[i], true, true)
-		newsites = append(newsites, newsite)
+	siteWriteMu.Lock()
+	defer siteWriteMu.Unlock()
+	if len(pendingSiteWrites) == 0 {
+		return nil
 	}
-	viper.Set("sites", newsites)
-	return viper.WriteConfig()
+	if err := writeSiteChanges(filepath.Join(ConfigDir, ConfigFile), pendingSiteWrites); err != nil {
+		return err
+	}
+	pendingSiteWrites = map[string]*siteWrite{}
+	return nil
 }
 
 func Get() *ConfigStruct {
@@ -774,6 +801,12 @@ func (siteConfig *SiteConfigStruct) Register() {
 // UsesAssessment retains the original opt-in flag as a compatibility alias.
 func (siteConfig *SiteConfigStruct) UsesAssessment() bool {
 	return siteConfig != nil && (siteConfig.AssessmentEnabled || siteConfig.AssessmentOnly)
+}
+
+// IsOnboardingQuarantined is intentionally narrow. Unknown or legacy empty
+// states remain governed by the existing assessment and protection gates.
+func (siteConfig *SiteConfigStruct) IsOnboardingQuarantined() bool {
+	return siteConfig != nil && strings.EqualFold(strings.TrimSpace(siteConfig.OnboardingState), SiteOnboardingQuarantine)
 }
 
 func (siteConfig *SiteConfigStruct) GetName() string {

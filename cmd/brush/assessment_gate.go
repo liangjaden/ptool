@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/sagan/ptool/client"
+	"github.com/sagan/ptool/cmd/brush/strategy"
 	"github.com/sagan/ptool/config"
 	"github.com/sagan/ptool/site"
 	"github.com/sagan/ptool/util"
@@ -15,6 +16,9 @@ import (
 func brushAssessmentReady(si site.Site) (bool, string) {
 	if si == nil || si.GetSiteConfig() == nil {
 		return false, "assessment configuration unavailable"
+	}
+	if si.GetSiteConfig().IsOnboardingQuarantined() {
+		return false, "site is in onboarding quarantine; normal growth remains on hold"
 	}
 	if !si.GetSiteConfig().UsesAssessment() {
 		return true, ""
@@ -55,15 +59,21 @@ func brushAssessmentReady(si site.Site) (bool, string) {
 		return false, "assessment H&R status is unknown or has unmet obligations; normal brushing remains on hold"
 	}
 	if !assessment.ReadyForBrush(util.Now()) {
-		return false, "assessment must pass every requirement and reach its deadline before normal brushing"
+		return false, "assessment requires the common end+24h completion recheck before normal brushing"
 	}
 	return true, ""
 }
 
+// AssessmentReadyForGrowth is shared by every download-producing growth
+// strategy. Safe zero-download cross-seeds use a separate admission lane.
+func AssessmentReadyForGrowth(si site.Site) (bool, string) {
+	return brushAssessmentReady(si)
+}
+
 // executeBrushMutation keeps the final assessment fetch next to the operation.
 // A false result means the lifecycle gate blocked it; true preserves the client
-// operation's ordinary error handling. No successful status is cached between
-// mutations, since later reads can fail or reveal a different assessment cycle.
+// operation's ordinary error handling. Task status and dates are persisted, but each mutation still requires a fresh
+// observation: later reads can fail or reveal a different assessment cycle.
 func executeBrushMutation(si site.Site, mutate func() error) (bool, error) {
 	if ready, reason := brushAssessmentReady(si); !ready {
 		return false, errors.New(reason)
@@ -72,28 +82,38 @@ func executeBrushMutation(si site.Site, mutate func() error) (bool, error) {
 }
 
 // refreshBrushMutationTargets runs inside the mutation callback, after the
-// potentially slow assessment proof. Ordinary accounts retain their existing
-// checks; opted-in accounts recheck live tags, categories and NoDel at the last
-// client boundary before applying a plan.
+// potentially slow assessment proof. Every account rechecks live protection,
+// promotion holds and NoDel at the last client boundary before applying a plan.
 func refreshBrushMutationTargets(ci client.Client, si site.Site, hashes []string, deleting bool) ([]string, error) {
-	if !si.GetSiteConfig().UsesAssessment() {
-		return hashes, nil
+	if !deleting {
+		var verified []string
+		for _, hash := range hashes {
+			t, err := client.ReadTorrentFresh(ci, hash)
+			if err != nil {
+				return nil, errors.New("client mutation target unavailable after brush verification")
+			}
+			if t != nil && t.InfoHash == hash && t.Category == config.BRUSH_CAT &&
+				!strategy.IsBrushProtected(t) && !strategy.PromotionHold(t, util.Now()) {
+				verified = append(verified, hash)
+			}
+		}
+		return verified, nil
 	}
 	ci.PurgeCache()
 	status, err := ci.GetStatus()
 	if err != nil || status == nil {
-		return nil, errors.New("client status unavailable after assessment verification")
+		return nil, errors.New("client status unavailable after brush verification")
 	}
 	if deleting && status.NoDel {
 		return nil, nil
 	}
 	torrents, err := ci.GetTorrents("", config.BRUSH_CAT, true)
 	if err != nil {
-		return nil, errors.New("client protection snapshot unavailable after assessment verification")
+		return nil, errors.New("client protection snapshot unavailable after brush verification")
 	}
 	var verified []string
 	for _, hash := range hashes {
-		if findManagedBrushTorrent(torrents, hash) != nil {
+		if t := findManagedBrushTorrent(torrents, hash); t != nil && !strategy.PromotionHold(t, util.Now()) {
 			verified = append(verified, hash)
 		}
 	}

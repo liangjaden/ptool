@@ -68,7 +68,7 @@ func Db() *gorm.DB {
 	if err != nil {
 		log.Fatalf("error create iyuu sqldb: %v", err)
 	}
-	err = _db.AutoMigrate(&Site{}, &Torrent{}, &Meta{})
+	err = _db.AutoMigrate(&Site{}, &Torrent{}, &Meta{}, &Binding{})
 	if err != nil {
 		log.Fatalf("iyuu sql schema init error: %v", err)
 	}

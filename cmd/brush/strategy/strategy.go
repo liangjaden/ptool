@@ -31,6 +31,7 @@ const (
 	DELETE_TORRENT_IMMEDIATELY_SCORE     = float64(99999)
 	RESUME_TORRENTS_FREE_DISK_SPACE_TIER = int64(5 * 1024 * 1024 * 1024)  // 5GB
 	DELETE_TORRENTS_FREE_DISK_SPACE_TIER = int64(10 * 1024 * 1024 * 1024) // 10GB
+	PromotionStopMarginSeconds           = int64(3600)
 )
 
 // --- Brush scoring v2 defaults (can be tuned later via config, for now constants) ---
@@ -99,6 +100,7 @@ type BrushSiteOptionStruct struct {
 	ExcludeTags             []string
 	AllowAddTorrents        int64
 	AcceptAnyFree           bool
+	AccountRatioBudgeted    bool // only the dedicated account-budget brush path sets this
 	// Per-site quota support
 	SiteName       string
 	SiteQuotaLimit int64 // 0 or negative => no limit
@@ -175,6 +177,7 @@ type AlgorithmOperationTorrent struct {
 
 type AlgorithmResult struct {
 	DeleteTorrents  []AlgorithmOperationTorrent // torrents that will be removed from client
+	PauseTorrents   []AlgorithmOperationTorrent // expired promotions: retain contents and stop downloading
 	StallTorrents   []AlgorithmModifyTorrent    // torrents that will stop downloading but still uploading
 	ResumeTorrents  []AlgorithmOperationTorrent // resume paused / errored torrents
 	ModifyTorrents  []AlgorithmModifyTorrent    // modify meta info of these torrents
@@ -207,6 +210,7 @@ type clientTorrentInfoStruct struct {
 	ResumeFlag          bool
 	DeleteCandidateFlag bool
 	DeleteFlag          bool
+	PromotionHold       bool
 }
 
 func countAsDownloading(torrent *client.Torrent, now int64) bool {
@@ -220,6 +224,37 @@ func canStallTorrent(torrent *client.Torrent) bool {
 
 func isTorrentStalled(torrent *client.Torrent) bool {
 	return !torrent.IsComplete() && torrent.Meta["stt"] > 0
+}
+
+// PromotionHold keeps incomplete contents once their known free period is near
+// its end. In particular, a previously throttled task must not keep downloading
+// billable bytes or become a deletion candidate after it has been paused.
+func PromotionHold(torrent *client.Torrent, now int64) bool {
+	return torrent != nil && !torrent.IsComplete() && torrent.Meta["dcet"] > 0 &&
+		torrent.Meta["dcet"]-now <= PromotionStopMarginSeconds
+}
+
+func CanPauseForPromotion(torrent *client.Torrent, now int64) bool {
+	return PromotionHold(torrent, now) && torrent.State == "downloading" && !IsBrushProtected(torrent)
+}
+
+// PromotionAllowsDownload shares the stop boundary with existing tasks. A
+// positive download limit provides a best-case duration, so even a download at
+// the full limit must leave the stop margin. Unknown deadlines/speeds do not
+// establish that a promotion will last until completion.
+func PromotionAllowsDownload(end, now, size, speedLimit int64) bool {
+	if end <= 0 {
+		return true
+	}
+	window := end - now
+	if window <= PromotionStopMarginSeconds {
+		return false
+	}
+	if size > 0 && speedLimit > 0 {
+		seconds := (size-1)/speedLimit + 1
+		return seconds < window-PromotionStopMarginSeconds
+	}
+	return true
 }
 
 /*
@@ -258,11 +293,17 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 	}
 	freespaceChange := int64(0)
 	pressureChange := int64(0)
+	siteQuotaDelta := int64(0)
+	siteSlots := siteOption.AllowAddTorrents
 	recordDeletionSpace := func(torrent *client.Torrent) {
 		freespaceChange += torrent.SizeCompleted
 		// Deletion also releases this task's unfinished commitment. This credit
 		// only relieves pressure; additions still use the original addBudget.
 		pressureChange += torrent.SizeCompleted + max(int64(0), torrent.Size-torrent.SizeCompleted)
+		if siteOption.SiteName != "" && torrent.GetSiteFromTag() == siteOption.SiteName {
+			siteQuotaDelta -= torrent.Size
+			siteSlots++
+		}
 	}
 	freespaceTarget := min(clientOption.MinDiskSpace*2, clientOption.MinDiskSpace+DELETE_TORRENTS_FREE_DISK_SPACE_TIER)
 	estimateUploadSpeed := clientStatus.UploadSpeed
@@ -293,7 +334,6 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 	siteQuotaLimit := siteOption.SiteQuotaLimit
 	siteName := siteOption.SiteName
 	var siteQuotaUsed int64 = 0
-	var siteQuotaDelta int64 = 0 // negative when deleting; positive when adding
 	if siteQuotaLimit > 0 && siteName != "" {
 		for _, torrent := range clientTorrents {
 			if torrent.GetSiteFromTag() == siteName {
@@ -345,19 +385,16 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 			continue
 		}
 
-		// mark torrents that discount time ends as stall
-		if torrent.Meta["dcet"] > 0 && torrent.Meta["dcet"]-siteOption.Now <= 3600 && torrent.Ctime <= 0 {
-			if canStallTorrent(torrent) {
-				meta := util.CopyMap(torrent.Meta, true)
-				meta["stt"] = siteOption.Now
-				stallTorrents = append(stallTorrents, AlgorithmModifyTorrent{
+		if PromotionHold(torrent, siteOption.Now) {
+			clientTorrentsMap[torrent.InfoHash].PromotionHold = true
+			if CanPauseForPromotion(torrent, siteOption.Now) {
+				result.PauseTorrents = append(result.PauseTorrents, AlgorithmOperationTorrent{
 					InfoHash: torrent.InfoHash,
 					Name:     torrent.Name,
-					Msg:      "discount time ends",
-					Meta:     meta,
+					Msg:      "known promotion ending; pause and retain contents",
 				})
-				clientTorrentsMap[torrent.InfoHash].StallFlag = true
 			}
+			continue
 		}
 
 		// skip new added torrents
@@ -467,7 +504,7 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 	// delete torrents
 	for _, deleteTorrent := range deleteCandidateTorrents {
 		torrent := clientTorrentsMap[deleteTorrent.InfoHash].Torrent
-		if clientStatus.NoDel || IsBrushProtected(torrent) {
+		if clientStatus.NoDel || IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].PromotionHold {
 			continue
 		}
 		shouldDelete := false
@@ -490,9 +527,6 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 		recordDeletionSpace(torrent)
 		estimateUploadSpeed -= torrent.UploadSpeed
 		clientTorrentsMap[torrent.InfoHash].DeleteFlag = true
-		if siteQuotaLimit > 0 && siteName != "" && torrent.GetSiteFromTag() == siteName {
-			siteQuotaDelta -= torrent.Size
-		}
 		if countAsDownloading(torrent, siteOption.Now) {
 			cntDownloadingTorrents--
 		}
@@ -505,7 +539,7 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 			if freespace+pressureChange > freespaceTarget {
 				break
 			}
-			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].DeleteFlag || !isTorrentStalled(torrent) {
+			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].PromotionHold || clientTorrentsMap[torrent.InfoHash].DeleteFlag || !isTorrentStalled(torrent) {
 				continue
 			}
 			result.DeleteTorrents = append(result.DeleteTorrents, AlgorithmOperationTorrent{
@@ -516,9 +550,6 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 			recordDeletionSpace(torrent)
 			estimateUploadSpeed -= torrent.UploadSpeed
 			clientTorrentsMap[torrent.InfoHash].DeleteFlag = true
-			if siteQuotaLimit > 0 && siteName != "" && torrent.GetSiteFromTag() == siteName {
-				siteQuotaDelta -= torrent.Size
-			}
 			if countAsDownloading(torrent, siteOption.Now) {
 				cntDownloadingTorrents--
 			}
@@ -527,11 +558,18 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 	}
 
 	// delete torrents due to max brush torrents limit
-	cntDeleteDueToMaxTorrents := max(cntTorrents-clientOption.MaxTorrents, -siteOption.AllowAddTorrents)
-	if !clientStatus.NoDel && cntDeleteDueToMaxTorrents > 0 && len(candidateTorrents) > 0 {
+	if !clientStatus.NoDel && (cntTorrents > clientOption.MaxTorrents || siteSlots < 0) && len(candidateTorrents) > 0 {
 		for _, deleteTorrent := range deleteCandidateTorrents {
+			if cntTorrents <= clientOption.MaxTorrents && siteSlots >= 0 {
+				break
+			}
 			torrent := clientTorrentsMap[deleteTorrent.InfoHash].Torrent
-			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].DeleteFlag {
+			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].PromotionHold || clientTorrentsMap[torrent.InfoHash].DeleteFlag {
+				continue
+			}
+			// A site's count overage cannot authorize deleting another site's
+			// contents. Global overage is considered independently.
+			if cntTorrents <= clientOption.MaxTorrents && torrent.GetSiteFromTag() != siteName {
 				continue
 			}
 			result.DeleteTorrents = append(result.DeleteTorrents, AlgorithmOperationTorrent{
@@ -546,17 +584,13 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 				cntDownloadingTorrents--
 			}
 			cntTorrents--
-			cntDeleteDueToMaxTorrents--
-			if cntDeleteDueToMaxTorrents == 0 {
-				break
-			}
 		}
 	}
 
 	// if still not enough free space, mark ALL torrents as stall
 	if diskSpaceKnown && freespace+pressureChange < clientOption.MinDiskSpace {
 		for _, torrent := range clientTorrents {
-			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].DeleteFlag || clientTorrentsMap[torrent.InfoHash].StallFlag {
+			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].PromotionHold || clientTorrentsMap[torrent.InfoHash].DeleteFlag || clientTorrentsMap[torrent.InfoHash].StallFlag {
 				continue
 			}
 			if canStallTorrent(torrent) {
@@ -576,7 +610,7 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 	// mark torrents as resume
 	if freespace+pressureChange >= max(clientOption.MinDiskSpace, RESUME_TORRENTS_FREE_DISK_SPACE_TIER) {
 		for _, torrent := range clientTorrents {
-			if IsBrushProtected(torrent) || torrent.State != "error" || torrent.UploadSpeed < clientOption.SlowUploadSpeedTier*4 ||
+			if IsBrushProtected(torrent) || clientTorrentsMap[torrent.InfoHash].PromotionHold || torrent.State != "error" || torrent.UploadSpeed < clientOption.SlowUploadSpeedTier*4 ||
 				isTorrentStalled(torrent) || clientTorrentsMap[torrent.InfoHash].ResumeFlag {
 				continue
 			}
@@ -627,7 +661,7 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 		for cntTorrents < clientOption.MaxTorrents &&
 			cntDownloadingTorrents < clientOption.MaxDownloadingTorrents &&
 			estimateUploadSpeed <= targetUploadSpeed*2 && len(candidateTorrents) > 0 &&
-			added < siteOption.AllowAddTorrents {
+			added < siteSlots {
 			candidateTorrent := candidateTorrents[0]
 			candidateTorrents = candidateTorrents[1:]
 			if candidateTorrent.Size <= 0 || candidateTorrent.Size > addBudget {
@@ -645,7 +679,7 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 							break
 						}
 						info := clientTorrentsMap[del.InfoHash]
-						if info == nil || info.DeleteFlag || IsBrushProtected(info.Torrent) {
+						if info == nil || info.DeleteFlag || info.PromotionHold || IsBrushProtected(info.Torrent) {
 							continue
 						}
 						t := info.Torrent
@@ -665,8 +699,6 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 							cntDownloadingTorrents--
 						}
 						cntTorrents--
-						// update site quota tracking
-						siteQuotaDelta -= t.Size
 						required -= t.Size
 					}
 					// If still not enough, try delete stalled incomplete torrents of this site
@@ -675,7 +707,7 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 							if required <= 0 {
 								break
 							}
-							if info == nil || info.DeleteFlag || IsBrushProtected(info.Torrent) {
+							if info == nil || info.DeleteFlag || info.PromotionHold || IsBrushProtected(info.Torrent) {
 								continue
 							}
 							t := info.Torrent
@@ -694,7 +726,6 @@ func Decide(clientStatus *client.Status, clientTorrents []*client.Torrent, siteT
 								cntDownloadingTorrents--
 							}
 							cntTorrents--
-							siteQuotaDelta -= t.Size
 							required -= t.Size
 						}
 					}
@@ -801,9 +832,10 @@ func rateSiteTorrentV1(siteTorrent *site.Torrent, siteOption *BrushSiteOptionStr
 		(!siteOption.AllowPaid && siteTorrent.Paid && !siteTorrent.Bought) ||
 		siteTorrent.Size < siteOption.TorrentMinSizeLimit ||
 		siteTorrent.Size > siteOption.TorrentMaxSizeLimit ||
-		(siteTorrent.DiscountEndTime > 0 && siteTorrent.DiscountEndTime-siteOption.Now < 3600) ||
+		!PromotionAllowsDownload(siteTorrent.DiscountEndTime, siteOption.Now, siteTorrent.Size, 0) ||
 		(!siteOption.AllowZeroSeeders && siteTorrent.Seeders == 0) ||
-		((!siteOption.AcceptAnyFree || siteTorrent.DownloadMultiplier != 0) && siteTorrent.Leechers <= siteTorrent.Seeders) {
+		(!siteOption.AccountRatioBudgeted && (!siteOption.AcceptAnyFree || siteTorrent.DownloadMultiplier != 0) && siteTorrent.Leechers <= siteTorrent.Seeders) ||
+		(siteOption.AccountRatioBudgeted && siteTorrent.Leechers<=0) {
 		score = 0
 		return
 	}
@@ -818,7 +850,7 @@ func rateSiteTorrentV1(siteTorrent *site.Torrent, siteOption *BrushSiteOptionStr
 		return
 	}
 	// 部分站点定期将旧种重新置顶免费。这类种子仍然可以获得很好的上传速度。
-	if !siteOption.AcceptAnyFree && siteOption.Now-siteTorrent.Time <= 86400*30 {
+	if !siteOption.AccountRatioBudgeted && !siteOption.AcceptAnyFree && siteOption.Now-siteTorrent.Time <= 86400*30 {
 		if siteOption.Now-siteTorrent.Time >= 86400 {
 			score = 0
 			return
@@ -918,7 +950,8 @@ func rateSiteTorrentV2(siteTorrent *site.Torrent, siteOption *BrushSiteOptionStr
 		siteTorrent.Size < siteOption.TorrentMinSizeLimit ||
 		siteTorrent.Size > siteOption.TorrentMaxSizeLimit ||
 		(!siteOption.AllowZeroSeeders && siteTorrent.Seeders == 0) ||
-		((!siteOption.AcceptAnyFree || siteTorrent.DownloadMultiplier != 0) && siteTorrent.Leechers <= siteTorrent.Seeders) {
+		(!siteOption.AccountRatioBudgeted && (!siteOption.AcceptAnyFree || siteTorrent.DownloadMultiplier != 0) && siteTorrent.Leechers <= siteTorrent.Seeders) ||
+		(siteOption.AccountRatioBudgeted && siteTorrent.Leechers<=0) {
 		score = 0
 		return
 	}
@@ -937,8 +970,8 @@ func rateSiteTorrentV2(siteTorrent *site.Torrent, siteOption *BrushSiteOptionStr
 		note = "brush exclude tags match"
 		return
 	}
-	// 折扣将尽的极端情况：10 分钟内结束，避免踩线
-	if siteTorrent.DiscountEndTime > 0 && siteTorrent.DiscountEndTime-siteOption.Now <= 10*60 {
+	// Admission and the existing-task pause boundary use the same margin.
+	if !PromotionAllowsDownload(siteTorrent.DiscountEndTime, siteOption.Now, siteTorrent.Size, 0) {
 		score = 0
 		note = "discount ends too soon"
 		return

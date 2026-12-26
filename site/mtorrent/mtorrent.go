@@ -92,7 +92,7 @@ func (m *Site) DownloadTorrentById(id string) (content []byte, filename string, 
 		return
 	}
 
-	log.Tracef("download torrent url %v", resp.Data)
+	log.Tracef("download torrent url %s", util.RedactURL(resp.Data))
 	content, filename, err = site.DownloadTorrentByUrl(m, m.HttpClient, resp.Data, id)
 	return
 }
@@ -200,7 +200,7 @@ func (m *Site) do(path string, query neturl.Values, body any, result any) error 
 	}
 	log.Tracef("Azuretls.Do response status=%d", res.StatusCode)
 	if res.StatusCode != 200 {
-		return fmt.Errorf("failed to fetch url: status=%d", res.StatusCode)
+		return util.FetchStatusError(res.StatusCode,http.Header(res.Header))
 	}
 
 	if err := json.Unmarshal(res.Body, result); err != nil {

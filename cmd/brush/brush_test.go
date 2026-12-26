@@ -97,7 +97,7 @@ func TestRefreshBrushAdditionSpaceReservesUnseenPending(t *testing.T) {
 		{
 			name: "visible pending already counted by status", unfinished: 35 * brushTestGiB,
 			pending:   map[string]int64{"a": 15 * brushTestGiB},
-			visible:   []*client.Torrent{{InfoHash: "a", Category: config.BRUSH_CAT, Size: 15 * brushTestGiB}},
+			visible:   []*client.Torrent{{InfoHash: "a", Category: config.BRUSH_CAT, Size: 15 * brushTestGiB, SizeTotal: 15 * brushTestGiB}},
 			wantSpace: 55 * brushTestGiB, wantPending: map[string]int64{},
 		},
 		{
@@ -108,7 +108,7 @@ func TestRefreshBrushAdditionSpaceReservesUnseenPending(t *testing.T) {
 		{
 			name: "some visible across categories", unfinished: 35 * brushTestGiB,
 			pending:   map[string]int64{"a": 15 * brushTestGiB, "b": 10 * brushTestGiB},
-			visible:   []*client.Torrent{nil, {InfoHash: "a", Category: client.AssessmentCategoryPrefix + "nicept", Size: 15 * brushTestGiB}},
+			visible:   []*client.Torrent{nil, {InfoHash: "a", Category: client.AssessmentCategoryPrefix + "nicept", Size: 15 * brushTestGiB, SizeTotal: 15 * brushTestGiB}},
 			wantSpace: 45 * brushTestGiB, wantPending: map[string]int64{"b": 10 * brushTestGiB},
 		},
 	} {
@@ -144,10 +144,10 @@ func TestRefreshBrushAdditionSpacePendingAppearsAcrossBatches(t *testing.T) {
 		switch step {
 		case 1:
 			c.status.UnfinishedSize += 15 * brushTestGiB
-			c.torrents = []*client.Torrent{{InfoHash: "a"}}
+			c.torrents = []*client.Torrent{{InfoHash: "a", Size: 15 * brushTestGiB, SizeTotal: 15 * brushTestGiB}}
 		case 2:
 			c.status.UnfinishedSize += 10 * brushTestGiB
-			c.torrents = append(c.torrents, &client.Torrent{InfoHash: "b"})
+			c.torrents = append(c.torrents, &client.Torrent{InfoHash: "b", Size: 10 * brushTestGiB, SizeTotal: 10 * brushTestGiB})
 		}
 		_, _, available, err := refreshBrushAdditionSpace(c, pending, 10*brushTestGiB)
 		if err != nil {

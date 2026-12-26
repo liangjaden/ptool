@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly ptool allocation observation
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

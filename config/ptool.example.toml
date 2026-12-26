@@ -73,6 +73,7 @@ cookie = 'cookie_here'
 #brushTorrentMaxSizeLimit = '1PiB' # 刷流：种子最大体积限制。体积大于此值的种子不会被选择
 #brushMaxDiskSize = '' # 刷流：限制该站点刷流种子占用的磁盘空间上限。示例 '10TiB'。留空表示不限制
 #brushAllowNoneFree = false # 是否允许使用非免费种子刷流
+#brushQingwaProgress = false # 仅青蛙：联合推进累计积分/计费下载/上传/分享率；启用后允许预算内的非免费目标下载，达保号后5.9停刷、1.2重启
 #brushAllowPaid = false # 是否允许使用'付费'种子刷流（付费种子：第一次下载或汇报时需要扣除积分）
 #brushAllowHr = false # 是否允许使用HR种子刷流。程序不会特意保证HR种子的做种时长，所以仅当你的账户无视HR(如VIP)时开启此选项
 #brushAllowZeroSeeders = false # 是否允许刷流任务添加当前0做种的种子到客户端

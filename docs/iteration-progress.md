@@ -1,0 +1,137 @@
+# 按审查顺序推进的迭代记录
+
+2026-10-23 用户授权按 [项目审查报告](project-review-20261023.md) 的顺序执行。先完成可靠执行与预算保护，再让 Iloli 观测和目标规划成为正式能力；其他站点的收益策略仍以 Iloli 验证通过为前提逐站调整。
+
+## 实施约束
+
+- 本地实现、离线验证、生产发布和真实收益验收分别记账，不以测试通过代替线上收益。
+- 共享程序发布采用 [部署协议](../deploy/README.md)，检查版本与 SELinux；保留其他会话和已有任务约束。
+- 既有 Iloli 样本继续观察；自动化不扩池、不删除数据、不暂停已完成任务。
+- 认证信息只在对应服务内部使用；日志和证据不包含 Cookie、认证头、profile UUID 或完整 tracker URL。
+
+## 当前批次
+
+| 批次 | 内容 | 状态 |
+|---|---|---|
+| 1 | qB 4/5、错误传播、限时/取消、会话恢复、标签与站点选值、日志脱敏 | 本地集成通过，见下方发布记录 |
+| 2 | 普通刷流、考核、官保和动态保种的最终预算、优惠和保护 | 回归及race通过，见下方发布记录 |
+| 3 | 配置原子合并、站点传输、Iloli持久化观测及优惠守卫 | 只读shadow通过；timer未接管；代理传输待单独修复 |
+| 4 | 账号预算、目标缺口、组合收益和可达性规划 | Iloli只读plan已实测；不触发收费下载 |
+| 5 | 辅种内容确认、按站推广及规模性能 | 辅种安全回归通过；真实辅种、逐站推广及性能提速待后续 |
+
+## 验证与发布记录
+
+- 配置写回改为持协作锁读取最新文件，仅合并本次变更字段；同字段并发变化会拒绝覆盖。编码和落盘通过临时文件、fsync、原子替换，保留权限。与不遵守同一锁的写者之间仍不是不可分割的比较交换。
+- 配置定向测试覆盖 TOML/YAML、并发修改其他字段、同字段冲突、并发导入、原文件解析/新文件编码失败、0600权限与临时文件清理；`go test ./config ./client -count=1 -timeout=60s` 通过。
+- CI增加vet、部署保护测试、tidy后差异检查；tag发布必须先运行同一验证工作流。尚未在GitHub运行该工作流。
+- 初始定向验证时未发布生产程序；当前发布状态见文末记录。
+
+## 正式观测与目标规划接口
+
+- `ptool --timeout 30 retention watch local ilolicon --state <文件> --max-pages 1 --budget 5m`：只读客户端与站点，0600原子保存观测；已有 heartbeat JSON 可用 `--import-state` 导入ID/hash/完整大小和最早期限，不把旧积分记录自动认作新程序验收证据。
+- `watch --apply` 的唯一写操作是对来源和 `_retention` 双标签、完整大小、保护均复核通过的未完成任务执行优惠临界暂停并读回。不会新增、删除、恢复或暂停已完成任务。默认不启用这个参数；现有 heartbeat 继续管理真实试验。
+- `retention plan local ilolicon --target-days 365 --download-reserve 100GiB`：报告年龄/计费下载/累计积分缺口、所需平均速率、未完成最坏计费暴露和用户预留后的下载预算。`--unposted-download` 是必须自行核实的站点记账滞后量，默认0只是假设。该命令不会触发下载或兑换。
+- `plan --candidates` 按当前小池限制做组合预览，逐笔重算非线性边际收益；列表大小尚未经元数据核对，因此不作为自动接纳凭证。理想小池可达性是乐观上界，不是承诺。
+- [service](../deploy/iloli-retention-watch.service) 和 [timer](../deploy/iloli-retention-watch.timer) 仅为模板，尚未安装或启用。需要只读对照通过后再切换，不能同时运行两套写控制器。
+
+## 2026-10-23 本轮实施结果
+
+| 审查项 | 落地行为 | 验证与剩余边界 |
+|---|---|---|
+| A1–A5 | qB 4/5 控制端点自适应；停止/恢复错误传播；正确删除标签；默认每请求30秒及命令取消；只读认证恢复一次、写请求不重放；新增定点读回与六项停止限制 | mock HTTP、错误/取消/认证/缺字段回归及 race；默认30秒是每请求，watch另有整轮预算 |
+| A6、A8、A9 | passkey选值修正；成功站点实例缓存及配置失效；派生凭据/失败缓存可清理；日志隐藏URL路径、认证头值、响应正文及argv；会话按站点/身份/行为隔离 | 站点、工具与并发回归；会话隔离不代表站点不会临时拒绝请求 |
+| A7 | CookieCloud站点写回在协作锁内读最新文件并按字段合并，冲突拒绝；原子替换并保持权限 | TOML/YAML、未知字段保留、并发冲突、缺省值/整数类型、失败不破坏原文件；绕过协作锁的外部写者仍有竞争窗口 |
+| A10 | 普通直连TLS连接/握手限时，保留CA和主机名验证；Iloli请求与重试退避可取消 | **HTTP CONNECT/SOCKS代理路径仍使用旧依赖，尚未完成同等修复** |
+| B1–B3 | 实际元数据之后重读全池，校验配额/下载承诺/并发/NoAdd/根内容冲突；删除失败停止该站新增，添加结果未知停止整轮；优惠≤1h真实暂停并读回；单站超数不删别站 | 包含不同来源、部分选择、待显现新增、单文件根目录、晚到保护/完成及HTTP200但未暂停等回归；用户/UI等非协作写者仍不能被本地锁原子排除 |
+| C1–C2 | 考核免费任务未来剩余计入潜在收费暴露；站点记账滞后单独计入；最后候选刷新后重新读客户端和时钟 | 不把暴露当已完成计费下载；保留新账号首笔免费启动，**未保证该首笔优惠失效后也必然守住分享率** |
+| C3 | 正式watch状态、最早优惠截止、限时请求、六项限制核验、站点明确做种状态、账号/客户端绑定、两次完成后观测；默认只读，apply仅临界暂停 | 扩页冲突/读取失败撤销旧行、账号切换、tracker归属与本轮失败、真实账号采集间隔、状态重启/损坏、完成种不误停均有回归；模板未启用，现有heartbeat继续 |
+| D1–D2 | 官保/动态保种候选与执行双重限制；真实大小+配置磁盘余量+全部未完成承诺；先确认实际回收再补种；删除前复核来源、保护、当前人数/活动/状态/NoDel | 3槽/30候选、满池轮换、共享文件不释放、未知写入/大小、最后时刻优惠过期、根冲突、保护和NoDel变化均覆盖 |
+| D3 | 辅种持共享锁重确认源；具体源引用临时保护；默认暂停添加并强制hash校验；仅明确观察校验完成且全量完整才恢复；`--check`续查pending任务 | 14项行为回归、race；未证明结果保持暂停和保护、不删数据；Transmission和错过快速校验状态时保守停留，尚未做真实辅种现场试验 |
+| 目标规划 | Iloli年龄/计费下载/累计积分缺口、目标天数所需速率、用户下载预留/未入账量/免费剩余暴露、组合边际重新计算 | 只读规划，默认用户预留100GiB可显式调整；不自动制造收费下载、不兑换魔力；其他站等级仍需官方逐站核实 |
+
+本轮完成基础安全与可观察性迭代；不是所有站点策略或全项目性能重构已经完成。下一阶段依据 Iloli 长期收益和真实目标预算做选种/组合优化；逐站推广、代理传输改造、内容资产清单和全池增量统计保留为后续独立迭代。
+
+### 集成验证
+
+- `go test ./... -count=1 -timeout=120s`：15个有测试包通过，104个无测试文件包。
+- `go vet ./...`：通过。
+- qB/client、config、普通刷流、考核、common、官保、动态保种、retention 的 `go test -race` 通过；站点缓存/隔离/身份及取消的针对性race也通过。
+- 部署脚本8项保护测试通过；`git diff --check`通过。
+- 首次离线tidy因缺少依赖自测模块无法完成；随后从官方Go代理补齐缓存，tidy通过。仅把已直接使用的utls标为直接依赖，未变更版本；再次离线tidy验证go.mod/go.sum稳定。
+- CI工作流增加test/vet/tidy差异/部署测试，tag发布依赖同一验证工作流；尚未实际触发GitHub Actions。
+- 独立Iloli只读shadow在服务器完成，150秒内取得四任务、三个明确精选做种样本及账号累计积分，未发生客户端写入。该耗时是观测基线，**不是已量化的性能提速**；定点读回减少了单任务确认对全池sync的依赖。
+- 快速样本链路已验收通过，证据和归因限制见 [Iloli记录](iloli-retention.md)。慢样本未完成，继续保留优惠安全监测；不自动启用正式timer或扩展到其他站点。
+
+### Iloli目标规划实测
+
+01:19:10只读规划成功：还缺636,998.6累计积分；若期望365天补足，需要平均72.72/小时，当前约26.86/小时。即使把剩余试验池按理想成熟、低人数资源填满，估算总速率也仅约41.86/小时，不能承诺一年内达标。还缺约401.66GiB计费下载；在安全分享率3.5、用户预留100GiB、全部未完成Iloli剩余按最坏收费预留、假设未入账量为0时，额外预算约2.58TiB。这个预算受页面舍入与未入账假设限制，不是下载授权。当前主要瓶颈仍是积分速率，计费下载应结合真实内容需求安排。未下载新内容、未扩池。证据：ignored `.local/iloli-goal-plan-20261023.json`。
+
+### 发布与交接
+
+2026-10-23 01:25:55最终构建已通过共享部署脚本发布，SHA-256 `1e37551e4732c195f68711591493f2b2fea47cbdc1af2b4781b6fdec11f7eea7`；01:25:56独立复核为`system_u:object_r:bin_t:s0`、SELinux Enforcing。整个发布窗口均先预检与核对预期当前哈希，给暂存inode标注后原子替换，保留逐次备份。首个本轮版本之前的备份为`/home/workplace/ptool.before-ntbfp9xe`，最终替换前备份为`/home/workplace/ptool.before-sbd825s7`。最终补充了watch认证/解析错误分类、非合格收益轮次的最新账号指标和当前tracker状态，retention定向测试通过。发布证据位于ignored `.local/iteration-release-complete-20261023.json`、`.local/iteration-runtime-complete-20261023.json`。
+
+NicePT timer仍disabled/inactive，原service invocation未变化，普通守护未重启；新CLI用于后续调用，不能将磁盘上的程序替换当作旧常驻进程已经使用新代码。没有修改站点配置、tracker、兑换魔力或新增试验任务。正式watch模板未安装启用；现有heartbeat继续跟踪54022优惠安全。源码改动保留在工作区，未提交或推送Git。
+
+### IYUU 独立接入（2026-12-23）
+
+沿用 Audiences 会话的 PT 主机和生产配置。服务器独立入口 `/home/workplace/ptool-iyuu-fa88810543ba`，SHA-256 `fa88810543ba7551f84a91a439802bb65b0d03a579dd35ea45fd737ceb47ef98`。未替换共享入口，未启用定时任务。服务器 DNS 曾超时，随后公开站点接口成功，105 站中映射 mteam、hdhome、nicept、audiences、hh、zmpt、ubits、qingwa、ilolicon。Piggo 的 piggo-api 未映射。映射不证明站规允许或有收益。
+
+生产 /root/.config/ptool/ptool.toml 的 iyuuToken 为空。未提交源哈希。待绑定后先核对状态，再用 local 的小范围源标签和单一已核准目标站 dry-run。按站记录候选、完整校验、pending、实际上传和有效升级积分。保持现有考核、H&R 和保留边界，不能把查询结果直接当作可执行分配。未进行真实添加。
+
+### IYUU 绑定及首轮只读结果（取代上节的待绑定状态）
+
+当前独立入口 `/home/workplace/ptool-iyuu-409c0b5526b9`，上传 SHA-256 已验证。对齐 IYUUPlus v8.3.24 的请求版本、200 条分批和启用目标站上报，Piggo 指向 piggo-api。服务器 10 站全部映射。HDHome 绑定成功，profile sid=7、state=1，activated 仍为空；真实查询成功。不要重复绑定。status 原始输出含个人信息和令牌，不要转存或贴出。
+
+首次只读执行 `iyuu xseed local --dry-run --min-torrent-size 30GiB --request-server yes`。82 个源中 71 个有新候选，按源哈希汇总 3629.30 GiB。候选 250 个，mteam 58、hdhome 46、zmpt 39、ubits 42、qingwa 30、audiences 29、hh 5、ilolicon 1、nicept 0、piggo 0。大种样本不可外推。未下载候选元数据、写入下载器或启用调度。下一轮按站核对站规、H&R、计费与现有保留边界，小批校验通过再推广；不要直接全站去掉 dry-run。
+
+### 2026-12-23 IYUU 生产首批 200 个名额（进行中）
+
+用户将首批调整为 200。仅 local，源为 official-seeding-hh 中 400 MiB 至 3 GiB 完成任务，缓存 320 个源、221 命中、389 个候选。目标限定 ubits、zmpt、qingwa、mteam、hdhome。批次标签 `iyuu-20261223-200`，分类 `_iyuu`。查看 qB 标签实际状态、downloaded 和 Tracker 响应，不将提交数当作做种数。没有新增定时器。
+
+首批 b 添加 3 个，其中 1 个超过 120 秒后由 c 精确复查；三条都确认已做种，下载 0。2026-12-23 11:55 CST 启动一次性 systemd 单元 `iyuu-200-d`，使用 `/usr/local/bin/ptool-iyuu-24c6d59b5771`，只读缓存、小文件优先、新增上限 197、校验等待 20 分钟。私有日志 /root/.config/ptool/iyuu-20261223-200/d.log 可能含敏感数据。不要与本批并发重跑。超时或未确认任务维持暂停，需复核后再继续。优堡考核维护已对同站辅种补充 _assessment/nodel，保留其保护。织梦曾超时，关注站点成功率。
+
+长校验采用分阶段客户端锁，待验引用可见并发起校验后释放，观察到完整校验结束再取得锁并重新读取源、目标和准入。其他部署版本仍可能长时间占用客户端锁。没有替换共享入口。
+
+### 2026-12-23 全量上线（覆盖上节 200 限额）
+
+用户确认分片哈希、长度和文件布局相同时信任已完成源，其他可用源重新读盘。用户取消 200 上限。旧 d 在锁内确认 125 个已完成且无 pending 后主动停止，取消日志不代表新增失败。快速验证首条通过。新任务直接使用扫描缓存，未改变共享入口和原有定时器。
+
+- 主机独立入口 /usr/local/bin/ptool-iyuu-179cf5aaaece，SHA256 179cf5aaaece10675cc4cc411c6b860adc8e1603bb04631e5b1540da0a5e52a1。systemd 临时服务 ptool-iyuu-full，单次全量，无定时重跑。不要重复启动。
+- local，全部十站。全量快照 11540 个符合筛选的源，3545 个命中，6831 候选，含已完成 _brush，排除 noxseed、_iyuu、未完整和已存在目标。只增私有种。命令参数 `iyuu xseed local --new-only --trust-matching-pieces --include-brush --min-torrent-size=-1 --smallest-first --add-category _iyuu --add-tags iyuu-full-20261223 --check-wait 20m --slow --max-consecutive-fail 3 --request-server no`。
+- /root/.config/ptool/iyuu-20261223-200 下的 status.jsonl 是 ptool-iyuu-watch 每 120 秒只读聚合新旧两个标签的结果，主程序结束后退出。full.log 中 matchedPieces=true 表示分片免重读。只保留脱敏汇总，勿输出原始地址、Cookie、标题或令牌。13:54:29 128 条在做种，待验 0，下载 0。Audiences 有冷却，织梦 403，馒头间歇超时。连续失败站点本次跳过，不能把候选数当成功数。预览重跑避免高频请求。尚未改动删除调度，优堡等考核保护维持原样。
+
+### IYUU 长期调度（2026-12-23 14:04 CST 已上线）
+
+服务器命令 `ptool-iyuu-status`，qB 分类 `_iyuu`、标签 `_xseed_pending`。旧批次 iyuu-20261223-200、iyuu-full-20261223 和后续 iyuu-managed 一起计数。统计入口不展示哈希、站点密钥或文件名。2026-12-23 14:04 实测两项定时器 enabled/active，单次启动均成功，cycle 在首批运行时返回 plan wait。
+
+* ptool-iyuu-sample.timer 每 2 分钟读取 qB，分站存量、按天新增和上传/下载累计正增量存入 /root/.config/ptool/iyuu-scheduled/metrics.sqlite。只统计两次采样之间观察到的变化，删除前未采到的字节不可恢复。逻辑容量按任务计，跨站文件可能重复。积分无逐种入账证据，不能用上传量代替。
+* ptool-iyuu-cycle.timer 每 10 分钟检查。全量或同一服务运行期间不并发。空闲且有受管待验时每日最多实际复检一次，避免重复读盘。只处理匹配分类及批次标记、暂停、下载为 0 的 pending；源信息不存在或状态改变不写入。无故障时每日 04:20 后首个可用周期查询一次，第一次建立完整基线，此后周日复扫，其他日仅查询新增源。错过周日会补跑。失败的候选每日从缓存重试，已观察到的历史任务不自动重新添加。当天全量运行算作当日扫描，不额外调度。扫描错误回退缓存，任务结束状态及失败详见私有日志。
+* 程序 /usr/local/bin/ptool-iyuu-26f473e9fcd8，独立于共享程序。周期脚本 deploy/iyuu-schedule.py 安装为 /usr/local/bin/ptool-iyuu-status。服务单元在 deploy/ptool-iyuu-{cycle,sample}.{service,timer}。日常日志和 schedule.json 在 /root/.config/ptool/iyuu-scheduled/，仅 root 可读。zmpt 连续 403 已列入 holds，认证恢复后在 cycle 未运行时移除对应站名。禁用定时器不会终止已启动任务。首批原服务仍按原参数运行，禁止手动并发重跑。
+
+### 织梦登录恢复与续跑（2026-12-23 14:32 CST）
+
+用户更新 Cookie 后，织梦列表登录态 200，ptool status --timeout 45 成功，实际新增一条辅种，Tracker status=2、下载 0。已移除 zmpt 授权暂停并处理旧批次的失效记录。服务器 DNS 仍有间歇超时。旧全量在青蛙 99.34% 校验不完整时停下，该条继续暂停并保留。新版仅在已观察到校验、确认停止、零下载且不完整时允许跳过继续，未知状态仍停批。已切换 /usr/local/bin/ptool-iyuu-56769a432586 和对应调度脚本；ptool-iyuu-resume 从缓存接续，持有 cycle.lock，排除 managed.txt 记录，完成后由原定时器接管。
+
+### 辅种分站队列和缩短客户端持锁时间（2026-12-23）
+
+切换时累计 175 条，174 条做种。旧 resume 批次的 12 条均完整，下载 0。持客户端锁检查后停止旧批次，采样刷新 175 条历史哈希，沿用本地 IYUU 缓存启动 ptool-iyuu-optimized。10 站独立取种，单消费者复核和写入。分片哈希与文件布局完全一致才允许免重复读盘。原有青蛙待验项保留暂停。
+
+IYUU、青蛙、考核和普通刷流使用 b1a8edfef0ae，Piggo 受限入口为 ade8a7c27d58。独立更新守护脚本的两处刷流调用，保留共享 ptool。服务器原件备份分别为 ptool_daemon.sh.before-pmc5m3td、ptool-piggo-ratio.before-c784tkqm、ptool-qingwa-retention.before-9aagokq0、ptool-assessment-safe.before-z_r45kpk、ptool-audiences.before-d9t2rc60、ptool-iyuu-status.before-grxapym_。部署前验证 SHA 和 SELinux 标签。全量 Go 测试、四个变更包的竞态测试及周期脚本测试通过。
+
+### 快慢队列及 qB 多文件判定（2026-12-23）
+
+普通刷流 b700be3173d6 在实际删除成功后按原格式追加统计，省去启动时回放整个统计文件。守护脚本备份为 ptool_daemon.sh.before-4fno7hul。双队列首批从 496 条开始，青蛙完整校验 40.376 秒期间快速队列验证了 13 条。该批共验证 73 条，另有 90 次源状态检查未通过。抽查 100 个候选源时发现 15 个多文件任务的部分文件缺少 is_seed，全部文件进度为 1，所有分片状态为 2。
+
+切换时已有 569 条托管记录。IYUU 专用程序 430107e830e4，服务 ptool-iyuu-pieces，日志 iyuu-scheduled/pieces.log。仅辅种核对缺失字段时查询 qB pieceStates，要求文件进度满、未跳过、分片范围覆盖完整且所有状态为 2。明确 is_seed=false 仍拒绝。分片哈希和布局比对保持，无法匹配时转完整校验。状态脚本备份 ptool-iyuu-status.before-twvxckuv 与 ptool-iyuu-status.before-0piwcf3h。
+
+### 2026-12-23 18:05 CST 分流优化
+
+已切换每日调度至 718319b1861b，状态脚本备份 ptool-iyuu-status.before-9sz4aaa2。保留运行中的 pieces 批次至自然结束。对 qB 暂停任务逐个核对种子对应关系、路径、分片大小和分片哈希，已记录 8 对同规格分片冲突和 1 对已校验不完整。没有更改 qB 任务。全量 Go 测试、相关包竞态测试、调度脚本测试及服务器只读试运行通过。
+
+### 2026-12-24 13:02 调度故障恢复
+
+12:00 获取 qB 清单超时被当作空候选，后续 retry_at 归零。按当天最近有效 Backlog 记录恢复 5 个站点、3950 个剩余和 13 个延后项。调度脚本旧版备份 /usr/local/bin/ptool-iyuu-status.before-ge3zth94，状态备份 /root/ptool-resume.MLfFFxhA/before.json。使用独立版本 96461961228d，仅执行缓存续跑，未增加远端扫描，未重启 qB。全量 Go 测试、相关竞态测试、7 项调度测试和服务器预览通过。qB 三次登录耗时 0.14–0.16 秒，分类清单读取 0.58–0.60 秒，另有间歇超时。观察到 qB 主线程出现 folio_wait_bit_common，磁盘等待与超时的因果关系尚未确认。
+
+### 2026-12-24 15:57 校验恢复与观察
+
+调度脚本切换到 d6697d1f1759，生产原件备份 ptool-iyuu-status.before-_ziixhi8，第二次脚本更新前备份 ptool-iyuu-status.before-15fj3p70，状态备份 /root/ptool-auto.VIK0N6XC/before.json。15:24 超时后重查 3 个完整暂停目标，39 GiB 青蛙与源分片、布局一致，已恢复。34.6 GiB 青蛙完整复查启动，另有 111.85 GiB HDHome 等待。独立复核和缓存续跑并行，原 9 条不完整任务不恢复。首次即时检查的 47 条未显示 Tracker 的任务均为更新中。监测期间 sda 忙碌率样本为 79%–92%，qB 多次出现大量主缺页，15:58 登录耗时 13.28 秒。没有证据能将所有超时归于单一原因。没有重启 qB 或改变其全局设置。

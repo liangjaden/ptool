@@ -1,0 +1,13 @@
+[Unit]
+Description=Observe the existing Iloli retention pilot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+# Read-only client/site observation. State is persisted locally. Enable --apply
+# only after shadow comparison and after retiring the previous write controller.
+ExecStart=/home/workplace/ptool --timeout 30 retention watch local ilolicon --max-pages 1 --budget 5m
+TimeoutStartSec=330

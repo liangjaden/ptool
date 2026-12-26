@@ -548,11 +548,9 @@ https://www.dmm.co.jp/dc/doujin/-/detail/=/cid={{number | regex_search("\\bd_\\d
 			Comment: "熊猫高清",
 		},
 		"piggo": {
-			Type:              "nexusphp",
-			Url:               "https://piggo.me/",
-			TorrentsExtraUrls: []string{"special.php"},
-			SearchUrl:         `search.php?search=%s&search_area=0`,
-			Comment:           "猪猪",
+			Type:    "piggo-api",
+			Url:     "https://piggo.me/",
+			Comment: "猪猪（令牌 API；刷流需分享率预算）",
 		},
 		"ptcafe": {
 			Type:    "nexusphp",

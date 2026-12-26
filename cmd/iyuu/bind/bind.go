@@ -3,7 +3,6 @@ package bind
 import (
 	"fmt"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/sagan/ptool/cmd/iyuu"
@@ -42,7 +41,6 @@ func init() {
 }
 
 func bind(cmd *cobra.Command, args []string) error {
-	log.Tracef("iyuu token: %s", config.Get().IyuuToken)
 	if config.Get().IyuuToken == "" {
 		return fmt.Errorf("you must config iyuuToken in ptool.toml to use iyuu functions")
 	}

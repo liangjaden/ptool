@@ -142,6 +142,8 @@ func (c *metadataCycleClient) AddTorrent(contents []byte, option *client.Torrent
 		InfoHash: info.InfoHash, Size: info.Size, SizeTotal: info.Size,
 		Category: option.Category, Tags: append([]string(nil), option.Tags...),
 		UploadedSpeedLimit: option.UploadSpeedLimit, Meta: meta,
+		SeedingLimits: &client.SeedingLimits{Ratio: -1, SeedingMinutes: -1, InactiveMinutes: -1,
+			EffectiveRatio: -1, EffectiveSeedingMinutes: -1, EffectiveInactiveMinutes: -1},
 	}
 	return nil
 }

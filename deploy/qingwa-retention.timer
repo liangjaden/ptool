@@ -1,0 +1,11 @@
+[Unit]
+Description=Qingwa combined progression every five minutes after completion
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
