@@ -8,6 +8,16 @@ import snapshot
 
 
 class AllocationTest(unittest.TestCase):
+    def test_iyuu_pending_marker_is_classified_even_without_spacing_or_active_marker(self):
+        def task(category, tags):
+            return dict(category=category, tags=tags, size=100, amount_left=0,
+                        upspeed=0, state="stalledUP")
+
+        sync = dict(full_update=True, server_state=dict(free_space_on_disk=200),
+                    torrents={"pending": task("_iyuu", "site:hh,_xseed_pending")})
+        data = snapshot.summarize(sync, {"hh"}, 50)
+        self.assertEqual(data["pools"]["hh"]["iyuu"]["tasks"], 1)
+
     def test_empty_newcomer_pool(self):
         data = dict(pools={}, qingwa=None, assessment_sites=["audiences"], hh_account=None)
         self.assertEqual(snapshot.shadow_plan(data)["lifecycle_priority"]["audiences"], 0)

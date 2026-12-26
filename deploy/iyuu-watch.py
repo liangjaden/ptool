@@ -12,6 +12,11 @@ from urllib.parse import urlsplit
 import requests
 
 
+def split_tags(value):
+    """Parse qBittorrent's comma-separated tag field independently of spacing."""
+    return [tag.strip() for tag in str(value or "").split(",") if tag.strip()]
+
+
 def summarize(rows):
     active = {"stalledUP", "uploading", "forcedUP"}
     return {
@@ -19,12 +24,12 @@ def summarize(rows):
         "count": len(rows),
         "seeding": sum(t["state"] in active for t in rows),
         "states": dict(Counter(t["state"] for t in rows)),
-        "pending": sum("_xseed_pending" in t["tags"].split(", ") for t in rows),
+        "pending": sum("_xseed_pending" in split_tags(t["tags"]) for t in rows),
         "tracker_missing": sum(t["state"] in active and not t["tracker"] for t in rows),
         "logical_gib": round(sum(t["size"] for t in rows) / 2**30, 2),
         "downloaded": sum(t["downloaded"] for t in rows),
         "uploaded": sum(t["uploaded"] for t in rows),
-        "sites": dict(Counter(tag[5:] for t in rows for tag in t["tags"].split(", ") if tag.startswith("site:"))),
+        "sites": dict(Counter(tag[5:] for t in rows for tag in split_tags(t["tags"]) if tag.startswith("site:"))),
     }
 
 
@@ -48,7 +53,7 @@ def read(tags):
             response = q.get(url + "torrents/info", params={"tag": tag}, timeout=20, allow_redirects=False)
             response.raise_for_status()
             for t in response.json():
-                if tag in t["tags"].split(", "):
+                if tag in split_tags(t["tags"]):
                     rows[t["hash"]] = t
         return summarize(list(rows.values()))
 

@@ -39,6 +39,14 @@ def add(bucket, torrent):
         bucket["errors"] += 1
 
 
+def is_iyuu_task(category, tags):
+    """Recognize current and legacy IYUU markers without trusting category alone."""
+    if category != "_iyuu":
+        return False
+    return ("_xseed" in tags or "_xseed_pending" in tags or
+            any(tag.startswith("_xseed_source_pending:") for tag in tags))
+
+
 def summarize(sync, sites, reserve):
     if sync.get("full_update") is not True or reserve < 0:
         raise ValueError("incomplete client snapshot")
@@ -57,7 +65,7 @@ def summarize(sync, sites, reserve):
                                         (owner == "hh" and category == "官保") or
                                         "_official_point" in tags):
             kind = "official"
-        elif category == "_iyuu" and "_xseed" in tags:
+        elif is_iyuu_task(category, tags):
             kind = "iyuu"
         elif category == "_brush":
             kind = "ordinary_brush"

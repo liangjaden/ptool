@@ -29,6 +29,11 @@ HOLD = re.compile(r"AuthHold ([\w-]+)|from site ([\w-]+): .*?status[= ]40[13]\b"
 REVIEW_INTERVAL = 600
 
 
+def split_tags(value):
+    """Parse qBittorrent's comma-separated tag field independently of spacing."""
+    return [tag.strip() for tag in str(value or "").split(",") if tag.strip()]
+
+
 def live(unit):
     answer = subprocess.check_output(["systemctl", "show", unit, "-p", "ActiveState", "--value"],
                                      text=True, timeout=15).strip()
@@ -69,7 +74,7 @@ def read_rows(track=False):
         items = res.json()
         if not isinstance(items, list):
             raise RuntimeError("invalid client inventory")
-        tasks=[t for t in items if t["category"] == "_iyuu" and TAGS.intersection(t["tags"].split(", "))]
+        tasks=[t for t in items if t["category"] == "_iyuu" and TAGS.intersection(split_tags(t["tags"]))]
         if track:
             print("qB login_ms=%d list_ms=%d"%((logged-before)*1000,(time.monotonic()-logged)*1000),flush=True)
             check_trackers(q,url,tasks)
@@ -117,7 +122,7 @@ def summarize(items, now, db):
         db.execute("BEGIN IMMEDIATE")
         old = {h: (u,d) for h,u,d in db.execute("SELECT * FROM seen")}
         for t in items:
-            tags = t["tags"].split(", ")
+            tags = split_tags(t["tags"])
             site = next((a[5:] for a in tags if a.startswith("site:")), "unknown")
             x = report["sites"].setdefault(site, dict(count=0,seeding=0,size=0,up=0,down=0))
             x["count"] += 1
@@ -341,14 +346,14 @@ def cycle(db, preview=False):
             state["retry_at"]=int(time.time())+600
         write("schedule.json",json.dumps(state,ensure_ascii=False))
         raise
-    report = {"pending":sum("_xseed_pending" in t["tags"].split(", ") for t in items)}
+    report = {"pending":sum("_xseed_pending" in split_tags(t["tags"]) for t in items)}
     if any(t["downloaded"]>0 or t["state"] in ("error","missingFiles","downloading","forcedDL") for t in items):
         raise RuntimeError("unexpected payload or file error")
     def save(label):
         state["result"]=today+" "+label
         write("schedule.json",json.dumps(state,ensure_ascii=False))
     if state.get("verify_pause"):
-        pending=[t for t in items if "_xseed_pending" in t["tags"].split(", ")]
+        pending=[t for t in items if "_xseed_pending" in split_tags(t["tags"])]
         if not pending or any(t["state"] not in ("stoppedUP","stoppedDL") for t in pending):
             state["retry_at"]=int(time.time())+600
             save("等待确认客户端暂停状态")

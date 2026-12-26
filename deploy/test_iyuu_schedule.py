@@ -9,6 +9,11 @@ iyuu=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(iyuu)
 
 class Schedule(unittest.TestCase):
+    def test_split_tags_accepts_qb_csv_with_or_without_spaces(self):
+        self.assertEqual(iyuu.split_tags("site:hh,_xseed_pending, iyuu-managed"),
+                         ["site:hh", "_xseed_pending", "iyuu-managed"])
+        self.assertEqual(iyuu.split_tags(""), [])
+
     def test_schedule(self):
         now=dt.datetime(2026,12,23,4,20)
         self.assertEqual(iyuu.plan({},now,True),"wait")
@@ -29,7 +34,7 @@ class Schedule(unittest.TestCase):
             iyuu.DIR=pathlib.Path(tmp)
             db=iyuu.store()
             now=dt.datetime.now()
-            task=dict(hash="abc",tags="site:hh, _xseed",state="stalledUP",added_on=now.timestamp(),uploaded=12,downloaded=0,size=512,tracker="ok")
+            task=dict(hash="abc",tags="site:hh,_xseed",state="stalledUP",added_on=now.timestamp(),uploaded=12,downloaded=0,size=512,tracker="ok")
             for up in [12,12,23]:
                 task["uploaded"]=up
                 iyuu.summarize([task],now,db)
