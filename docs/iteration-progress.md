@@ -158,7 +158,7 @@ IYUU、青蛙、考核和普通刷流使用 b1a8edfef0ae，Piggo 受限入口为
 
 - 站点 HTTP 客户端现在统一使用有界 transport。直连、HTTP/HTTPS CONNECT 和 SOCKS5/SOCKS5H 都把连接、代理握手、目标 TLS 握手绑定到同一请求上下文，移除了代理路径中 AzureTLS 旧的二次直连 pin 探测；目标 TLS 仍执行 CA、主机名和浏览器 ClientHello 校验。
 - 新增代理成功和代理停滞超时回归；`go test ./... -count=1 -timeout=180s`、`go vet ./...`、`go test -race ./client/transmission ./site` 及部署保护测试全部通过。
-- Transmission RPC 的 `sizeWhenDone` 是 bit 类型，适配器现在转换为公共接口所需的 byte 类型，并有回归覆盖未完成总量和下载中未完成量。该修复随共享程序以 SHA-256 `8400d6b58e0965c613920a3aaf239efaefe1368c15e1f33785467e86bbc1f173` 通过 `deploy/install-ptool.py` 原子发布；SELinux 保持 Enforcing，入口保持 `bin_t`，发布前版本备份为 `/home/workplace/ptool.before-_cg422nj`。没有重启正在运行的守护进程，下一次新进程启动时使用新入口。
+- Transmission RPC 的 `sizeWhenDone` 是 bit 类型，适配器现在转换为公共接口所需的 byte 类型，并有回归覆盖未完成总量和下载中未完成量。该修复随共享程序以 SHA-256 `d74e8ba872075ce8c560c47a58fd29f7c35187e449f3fc993e088be7a7afbefd` 通过 `deploy/install-ptool.py` 原子发布；SELinux 保持 Enforcing，入口保持 `bin_t`，发布前版本备份为 `/home/workplace/ptool.before-ke7wrnbi`。没有重启正在运行的守护进程，下一次新进程启动时使用新入口。
 - 生产只读核对显示 IYUU、回收和总调度 timer 均 active，`schedule.json` 仍是 `apply_review_pending=true`，所以未手工重跑写入。全局容量影子最新快照为 17111 个任务、约 2.01 TiB 空闲、约 76.1 GiB 未完成，`capacity_available`、`release_allowed=false`、回收候选 0，没有新增、暂停、解绑或删除。
 - Transmission 生产配置仍指向 `http://localhost:9091`，现场没有监听进程；`ptool status tr` 真实返回连接拒绝。因此 Transmission 字段、性能基线和代理业务流量仍未声称完成，恢复该服务后再做只读核对即可。
 
