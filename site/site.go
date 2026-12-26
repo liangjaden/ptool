@@ -298,7 +298,9 @@ func PrintTorrents(output io.Writer, torrents []*Torrent, filter string, now int
 		} else if torrent.DownloadMultiplier == 0 && torrent.UploadMultiplier == 0 {
 			freeStr += "Z"
 		}
-		if torrent.PolicyUnknown { freeStr = "?" }
+		if torrent.PolicyUnknown {
+			freeStr = "?"
+		}
 		name := torrent.Name
 		process := "-"
 		if torrent.IsActive {
@@ -526,10 +528,8 @@ func CreateSiteHttpClient(siteConfig *config.SiteConfigStruct, globalConfig *con
 		session.InsecureSkipVerify = true
 	}
 	session.MaxRedirects = uint(maxRedirects)
-	if proxy == "" {
-		if err := initAssessmentTransport(session); err != nil {
-			return nil, nil, fmt.Errorf("failed to initialize bounded site transport: %w", err)
-		}
+	if err := initAssessmentTransport(session); err != nil {
+		return nil, nil, fmt.Errorf("failed to initialize bounded site transport: %w", err)
 	}
 	siteSessions[hash] = session
 	created = true
@@ -555,8 +555,10 @@ func DownloadTorrentByUrl(siteInstance Site, httpClient *azuretls.Session, torre
 	}
 	mimeType, _, _ := mime.ParseMediaType(header.Get("content-type"))
 	if mimeType != "" && mimeType != "application/octet-stream" && mimeType != "application/x-bittorrent" {
-		if e:=MetadataPageError(siteInstance.GetName(),res.Url,res.Body);e!=nil{return nil,"",e}
-        return nil, "", fmt.Errorf("server return invalid content-type: %s", mimeType)
+		if e := MetadataPageError(siteInstance.GetName(), res.Url, res.Body); e != nil {
+			return nil, "", e
+		}
+		return nil, "", fmt.Errorf("server return invalid content-type: %s", mimeType)
 	}
 	filename := util.ExtractFilenameFromHttpHeader(header)
 	filenamePrefix := siteInstance.GetName()

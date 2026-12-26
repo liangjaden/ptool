@@ -152,7 +152,9 @@ func (trclient *Client) buildDerivative() {
 	unfinishedDownloadingSize := int64(0)
 	var contentPathTorrents = map[string][]*transmissionrpc.Torrent{}
 	for _, torrent := range trclient.torrents {
-		usize := int64(float64(*torrent.SizeWhenDone) * (1 - *torrent.PercentDone))
+		// The RPC fork exposes sizeWhenDone as cunits.Bits. The common
+		// client.Status contract is bytes, just like qBittorrent's API.
+		usize := int64(float64(*torrent.SizeWhenDone) * (1 - *torrent.PercentDone) / 8)
 		unfinishedSize += usize
 		if *torrent.Status != 0 {
 			unfinishedDownloadingSize += usize

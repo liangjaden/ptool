@@ -1,6 +1,7 @@
 package site
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	standardtls "crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -318,10 +320,118 @@ func TestSiteTransportFactoryBoundsAllDirectSessionsAndPreservesProxy(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ordinary.Transport == nil || proxied.Transport != nil || direct.Transport == nil {
-		t.Fatal("all direct sessions should initialize the bounded TLS transport; proxy remains unchanged")
+	if ordinary.Transport == nil || proxied.Transport == nil || direct.Transport == nil {
+		t.Fatal("all site sessions should initialize the bounded TLS transport")
 	}
 	if proxied.ProxyDialer == nil || direct.ProxyDialer != nil || direct == proxied || direct == ordinary {
-		t.Fatal("assessment TLS setup changed proxy behavior or shared a connection pool")
+		t.Fatal("assessment TLS setup changed proxy configuration or shared a connection pool")
+	}
+}
+
+func assessmentHTTPProxy(t *testing.T, target string, stall bool) (string, *atomic.Int32) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := new(atomic.Int32)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				request, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				count.Add(1)
+				if request.Host != target {
+					return
+				}
+				if stall {
+					var one [1]byte
+					_, _ = conn.Read(one[:])
+					return
+				}
+				upstream, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				_, _ = fmt.Fprint(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				finished := make(chan struct{}, 2)
+				go func() {
+					_, _ = io.Copy(upstream, conn)
+					finished <- struct{}{}
+				}()
+				go func() {
+					_, _ = io.Copy(conn, upstream)
+					finished <- struct{}{}
+				}()
+				<-finished
+			}()
+		}
+	}()
+	return listener.Addr().String(), count
+}
+
+func TestAssessmentTransportUsesBoundedHTTPProxyTunnel(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	proxyAddress, requests := assessmentHTTPProxy(t, strings.TrimPrefix(server.URL, "https://"), false)
+	session := azuretls.NewSession()
+	session.SetTimeout(500 * time.Millisecond)
+	if err := session.SetProxy("http://" + proxyAddress); err != nil {
+		t.Fatal(err)
+	}
+	if err := initAssessmentTransport(session); err != nil {
+		t.Fatal(err)
+	}
+	trustAssessmentTestServer(session, server)
+	t.Cleanup(func() {
+		session.Transport.CloseIdleConnections()
+		session.Close()
+	})
+	response, err := session.Do(&azuretls.Request{Url: server.URL, ForceHTTP1: true})
+	if err != nil || string(response.Body) != "ok" {
+		t.Fatalf("bounded proxy request failed: response=%v err=%v", response, err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("expected one proxy CONNECT, got %d", requests.Load())
+	}
+}
+
+func TestAssessmentTransportBoundsStalledHTTPProxy(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	proxyAddress, requests := assessmentHTTPProxy(t, strings.TrimPrefix(server.URL, "https://"), true)
+	session := azuretls.NewSession()
+	session.SetTimeout(80 * time.Millisecond)
+	if err := session.SetProxy("http://" + proxyAddress); err != nil {
+		t.Fatal(err)
+	}
+	if err := initAssessmentTransport(session); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		session.Transport.CloseIdleConnections()
+		session.Close()
+	})
+	started := time.Now()
+	_, err := session.Do(&azuretls.Request{Url: server.URL, ForceHTTP1: true})
+	if err == nil || time.Since(started) > time.Second {
+		t.Fatalf("stalled proxy should fail within the request budget: err=%v elapsed=%s", err, time.Since(started))
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("expected one stalled proxy CONNECT, got %d", requests.Load())
 	}
 }
