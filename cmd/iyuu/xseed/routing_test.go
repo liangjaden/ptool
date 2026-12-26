@@ -2,11 +2,13 @@ package xseed
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/glebarez/sqlite"
 	"github.com/sagan/ptool/cmd/common"
 	"github.com/sagan/ptool/cmd/iyuu"
 	"gorm.io/gorm"
 	"testing"
+	"time"
 )
 
 func TestMetadataRetry(t *testing.T) {
@@ -40,8 +42,24 @@ func TestMismatchPair(t *testing.T) {
 			t.Fatal(err)
 		}
 		held, err := loadMismatches(db, "a")
-		if err != nil || !held[mismatchKey("a", "s", "d")] || held[mismatchKey("a", "new", "d")] || len(held) != 1 {
+		record := held[mismatchKey("a", "s", "d")]
+		if err != nil || record.Reason == "" || record.NextRetry <= time.Now().Unix() || held[mismatchKey("a", "new", "d")].Reason != "" || len(held) != 1 {
 			t.Fatal(held, err)
 		}
+	}
+	var raw iyuu.Meta
+	if err := db.First(&raw, "key = ?", mismatchKey("a", "s", "d")).Error; err != nil {
+		t.Fatal(err)
+	}
+	var record mismatchRecord
+	if err := json.Unmarshal([]byte(raw.Value), &record); err != nil || record.Reason != "incomplete-stopped" {
+		t.Fatal(raw.Value, err)
+	}
+	if err := clearMismatch(db, "a", "s", "d"); err != nil {
+		t.Fatal(err)
+	}
+	held, err := loadMismatches(db, "a")
+	if err != nil || len(held) != 0 {
+		t.Fatal(held, err)
 	}
 }

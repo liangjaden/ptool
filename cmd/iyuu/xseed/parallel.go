@@ -151,7 +151,7 @@ func applyQueues(parent context.Context, name string, ci client.Client, queues m
 				skipped++
 				continue
 			}
-			if held[mismatchKey(name, r.TargetInfoHash, r.InfoHash)] {
+			if _, ok := held[mismatchKey(name, r.TargetInfoHash, r.InfoHash)]; ok {
 				skipped++
 				continue
 			}

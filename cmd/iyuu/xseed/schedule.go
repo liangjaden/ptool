@@ -73,6 +73,8 @@ func reviewPending(ctx context.Context, ci client.Client, name string, torrents 
 	if err != nil {
 		return err
 	}
+	now := time.Now().Unix()
+	heldReviewAttempted := false
 	// Handle newer stopped uploads first. Never overlap another full payload check.
 	sort.SliceStable(torrents, func(i, j int) bool { return torrents[i].Atime > torrents[j].Atime })
 	for _, t := range torrents {
@@ -86,9 +88,13 @@ func reviewPending(ctx context.Context, ci client.Client, name string, torrents 
 		if row.TargetInfoHash == "" {
 			continue
 		}
-		if held[mismatchKey(name, row.TargetInfoHash, t.InfoHash)] {
-			fmt.Println("Pending held: prior mismatch")
-			continue
+		if record, ok := held[mismatchKey(name, row.TargetInfoHash, t.InfoHash)]; ok {
+			if record.NextRetry > now || heldReviewAttempted {
+				fmt.Println("Pending held: prior mismatch")
+				continue
+			}
+			heldReviewAttempted = true
+			fmt.Println("Pending rechecking prior mismatch")
 		}
 		data, err := ci.ExportTorrentFile(t.InfoHash)
 		if err != nil {
@@ -126,6 +132,11 @@ func reviewPending(ctx context.Context, ci client.Client, name string, torrents 
 		if result.Pending && !result.IncompleteStopped {
 			fmt.Printf("ReviewDeferred unresolved stage=%s\n", result.Stage)
 			continue
+		}
+		if result.Verified && !result.Pending {
+			if err := clearMismatch(iyuu.Db(), name, row.TargetInfoHash, t.InfoHash); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
