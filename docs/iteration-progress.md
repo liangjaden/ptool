@@ -183,6 +183,6 @@ IYUU、青蛙、考核和普通刷流使用 b1a8edfef0ae，Piggo 受限入口为
 
 Transmission 当前没有部署，`localhost:9091` 的拒绝连接是未接入状态，不构成其它模块的等待条件。Transmission 适配器保留为未来接入后的独立现场验收项，IYUU、回收、全局容量影子和站点生命周期工作继续按 qB 路线推进。
 
-发现 qB 标签 CSV 可能返回无空格形式（例如 `site:hh,_xseed_pending`），旧调度器只按 `", "` 分割会漏计待验任务和站点。`deploy/iyuu-schedule.py` 已增加统一标签解析并以 SHA-256 `4e08066ef814692450e6c46cd87e2d3a8682fa3573c25a191e18d79941dff239` 原子发布到 `/usr/local/bin/ptool-iyuu-status`，保留备份 `/usr/local/bin/ptool-iyuu-status.before-tags-1798302709`，SELinux 仍为 `bin_t`。调度测试 57 项通过。
+发现 qB 标签 CSV 可能返回无空格形式（例如 `site:hh,_xseed_pending`），旧调度器只按 `", "` 分割会漏计待验任务和站点。`deploy/iyuu-schedule.py` 已增加统一标签解析并以 SHA-256 `4e08066ef814692450e6c46cd87e2d3a8682fa3573c25a191e18d79941dff239` 原子发布到 `/usr/local/bin/ptool-iyuu-status`，保留备份 `/usr/local/bin/ptool-iyuu-status.before-tags-1798302709`，SELinux 仍为 `bin_t`。部署测试 58 项通过，新增 watch 汇总回归覆盖。
 
 全局容量影子同样放宽了 IYUU 识别，`_iyuu` 分类结合 `_xseed`、`_xseed_pending` 或源待验标记均可归入 IYUU 池，避免待验任务落入 `other` 后绕过容量审查。`tools/allocation-shadow/snapshot.py` 已部署为 SHA-256 `886eae2e6642f7d74c901cb0a8bbd9940b3603503c60e6be23fedce237174512`，备份为 `/usr/local/lib/ptool-allocation-shadow/snapshot.py.before-tags-1798302776`，影子层仍只读且不触发释放。分配影子测试 16 项通过。
