@@ -198,3 +198,5 @@ Transmission 当前没有部署，`localhost:9091` 的拒绝连接是未接入�
 已使用 `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` 重新构建并核验为 Linux x86-64 ELF，随后用 guarded installer 原子更新共享、IYUU 周期和保护复核三个入口。统一 SHA-256 为 `81fd3272aa869775391b0db9d200640cd15b901898f787b7fbf07934ac5ebc08`。备份分别为 `/home/workplace/ptool.before-mkfjb_gh`、`ptool-iyuu-d6697d1f1759.before-r10fb9ta` 和 `ptool-iyuu-89913ccfbc5cc91cce23877ec5969b7593f9acfe8f1eedc19193c2511329b388.before-5bxi834d`。直接执行 `version` 已确认 `linux/amd64`，SELinux 仍为 Enforcing/bin_t。只清除了旧的 failed 状态，没有手工启动复核服务，等待 02:10 自然周期验证。
 
 `deploy/install-ptool.py` 现在发布前强制检查 Linux ELF 格式及目标主机架构，新增跨平台产物拒绝测试。部署测试共 59 项通过。
+
+02:20 自然周期已验证修复后的保护复核入口可以正常执行，service 以成功状态结束。该轮只重检一条约 4.70 GB 历史 mismatch，仍为 `Pending held: confirmed mismatch`；任务保持暂停和零下载，`apply_review_pending=true` 继续有效。没有新增、恢复、删除或下载。
