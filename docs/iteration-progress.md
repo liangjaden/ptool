@@ -172,4 +172,7 @@ IYUU、青蛙、考核和普通刷流使用 b1a8edfef0ae，Piggo 受限入口为
 
 ### 2026-12-26 IYUU mismatch 保守重检
 
-原有 mismatch 记录会永久跳过同一对源和目标，可能让已经修复的分片状态长期占住 pending 门禁。现改为每个自然复核周期最多重检一条，单条失败后冷却 24 小时。重检仍使用 `pending-only`、暂停状态、零下载、共享路径和完整内容校验，不会添加新任务。验证成功才清除对应 mismatch 记录，仍不完整或冲突则继续保护。共享入口和周期实际调用的独立入口均已部署 SHA-256 `43cdb81898c379b6c31e1e7096a33b7868d406e6045629a0d76d7119482d4b88`，备份分别为 `/home/workplace/ptool.before-r2kx35je` 和 `/usr/local/bin/ptool-iyuu-d6697d1f1759.before-a5546lli`。
+原有 mismatch 记录会永久跳过同一对源和目标，可能让已经修复的分片状态长期占住 pending 门禁。现改为每个自然复核周期最多重检一条，单条失败后冷却 24 小时。重检仍使用 `pending-only`、暂停状态、零下载、共享路径和完整内容校验，不会添加新任务。验证成功才清除对应 mismatch 记录，仍不完整或冲突则继续保护。共享入口和周期实际调用的独立入口均已部署 SHA-256 `53da82168494a09a0837c48c00ae682f3d1c93da5fad844eabdcc65f252b2c92`，共享入口备份为 `/home/workplace/ptool.before-glzcapuh`，周期入口备份为 `/usr/local/bin/ptool-iyuu-d6697d1f1759.before-scbhamju`，保护复核 service 实际入口 `/usr/local/bin/ptool-iyuu-89913ccfbc5cc91cce23877ec5969b7593f9acfe8f1eedc19193c2511329b388` 的备份为 `/usr/local/bin/ptool-iyuu-89913ccfbc5cc91cce23877ec5969b7593f9acfe8f1eedc19193c2511329b388.before-n2bo89hg`。
+
+
+00:20 的自然周期已启动一条 mismatch 重检，任务仍保持暂停和零下载，复核 service 正在运行。门禁继续保持，剩余任务不会并发重检。

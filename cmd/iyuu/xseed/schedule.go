@@ -89,7 +89,11 @@ func reviewPending(ctx context.Context, ci client.Client, name string, torrents 
 			continue
 		}
 		if record, ok := held[mismatchKey(name, row.TargetInfoHash, t.InfoHash)]; ok {
-			if record.NextRetry > now || heldReviewAttempted {
+			if record.NextRetry > now {
+				fmt.Printf("Pending held: prior mismatch cooldown=%ds\n", record.NextRetry-now)
+				continue
+			}
+			if heldReviewAttempted {
 				fmt.Println("Pending held: prior mismatch")
 				continue
 			}
