@@ -240,3 +240,5 @@ IYUU 已将已确认 mismatch 的保护复核改成独立的 10 分钟时钟。�
 资源租约 drop-in 已从 `ExecStartPre` 改为 `ExecCondition`。准入失败继续阻断写入，但 systemd 将其记录为 skipped，避免把容量不足或站点证据不足误报为服务故障。M-Team 现场验证已按该方式跳过，qB 和物理文件均未改变。
 
 Audiences 达到官种下限后，调度器现在先用完整本地核算判断 floor，直接跳过补位和站点访问。21:37 周期仅读取共享库存并结束，未再次申请租约。临时租约仍由 reconciler 按 grace 释放。
+
+同一阶段又发现并修复了 IYUU 的同日 review 提前返回边界。普通 review 已完成时，只要独立 mismatch 时钟到期，cycle 仍会先进入保护复核。部署后的受控周期已实际启动复核并顺延 due 时间，复核结束仍无恢复、下载或删除。
