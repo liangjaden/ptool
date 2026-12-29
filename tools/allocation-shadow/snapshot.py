@@ -1,7 +1,9 @@
 """Collect a read-only resource baseline for the production local qBittorrent client."""
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -260,6 +262,33 @@ def load_rule_snapshots(rule_folder, now):
     return result
 
 
+@contextlib.contextmanager
+def client_lock(config_path, timeout=60):
+    """Serialize a full qBittorrent observation with client mutations.
+
+    qBittorrent 5 can spend several seconds producing a full sync response for
+    a large task set.  Starting another login or inventory request concurrently
+    makes both requests less reliable, so the shadow observer uses the same
+    lock as the mutating executors while it reads the client.
+    """
+    path = Path(config_path).with_name("client-local.lock")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("client-local.lock unavailable")
+                time.sleep(0.2)
+        try:
+            yield handle
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def snapshot(config_path, folder):
     import requests
     config = tomllib.loads(config_path.read_text())
@@ -274,18 +303,20 @@ def snapshot(config_path, folder):
     if u.scheme not in {"https", "http"} or not u.hostname:
         raise ValueError("invalid client URL")
     base = urlunsplit((u.scheme, u.netloc.rsplit("@", 1)[-1], u.path.rstrip("/") + "/", "", ""))
-    with requests.Session() as session:
-        session.trust_env = False
-        response = session.post(base + "api/v2/auth/login", timeout=10, allow_redirects=False,
-                                data={"username": client.get("username", unquote(u.username or "")),
-                                      "password": client.get("password", unquote(u.password or ""))})
-        if response.status_code != 200 or response.text.strip() != "Ok.":
-            raise ValueError("client authentication failed")
-        response = session.get(base + "api/v2/sync/maindata", params={"rid": 0},
-                               timeout=35, allow_redirects=False)
-        response.raise_for_status()
-        data = summarize(response.json(), {s.get("name") or s["type"] for s in config["sites"]},
-                         int(reserve[1]) * 2**30)
+    with client_lock(config_path):
+        with requests.Session() as session:
+            session.trust_env = False
+            session.headers["Referer"] = base
+            response = session.post(base + "api/v2/auth/login", timeout=10, allow_redirects=False,
+                                    data={"username": client.get("username", unquote(u.username or "")),
+                                          "password": client.get("password", unquote(u.password or ""))})
+            if response.status_code != 200 or response.text.strip() != "Ok.":
+                raise ValueError("client authentication failed")
+            response = session.get(base + "api/v2/sync/maindata", params={"rid": 0},
+                                   timeout=35, allow_redirects=False)
+            response.raise_for_status()
+            data = summarize(response.json(), {s.get("name") or s["type"] for s in config["sites"]},
+                             int(reserve[1]) * 2**30)
     data["active_client"] = {"name": client["name"], "type": client["type"]}
     data["other_clients"] = {}
     data["headroom_after_visible_clients_before_unseen_bytes"] = data["headroom_before_unseen_commitments_bytes"]

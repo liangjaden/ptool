@@ -65,6 +65,7 @@ def read_rows(track=False):
         url = field("url").rstrip("/") + "/api/v2/"
         if urlsplit(url).hostname not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("local qB only")
+        q.headers["Referer"] = url.split("api/v2/", 1)[0]
         before=time.monotonic()
         q.post(url+"auth/login", data=dict(username=field("username"), password=field("password")),
                timeout=(4, 30), allow_redirects=False).raise_for_status()

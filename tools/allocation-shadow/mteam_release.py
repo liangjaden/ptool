@@ -1,4 +1,4 @@
-import argparse, json, re, requests, urllib.parse, time
+import argparse, fcntl, json, re, requests, urllib.parse, time
 from pathlib import Path
 p=argparse.ArgumentParser(); p.add_argument('--config',required=True); p.add_argument('--apply',action='store_true'); p.add_argument('--max-bytes',type=int,default=64*2**30); p.add_argument('--retain-bytes',type=int,default=1*2**40); p.add_argument('--audit-log',default='/var/log/ptool/mteam-release.jsonl'); a=p.parse_args()
 text=Path(a.config).read_text()
@@ -8,12 +8,21 @@ def field(name, source):
  return m.group(1) if m else ''
 client={k:field(k,block.group(0)) for k in ('url','username','password')}
 u=urllib.parse.urlsplit(client['url']); base=f'{u.scheme}://{u.hostname}:{u.port or (443 if u.scheme=="https" else 80)}'
-s=requests.Session(); r=s.post(base+'/api/v2/auth/login',data={'username':client.get('username',urllib.parse.unquote(u.username or '')),'password':client.get('password',urllib.parse.unquote(u.password or ''))},timeout=10); r.raise_for_status()
-import subprocess, fcntl
+lock=Path(a.config).with_name('client-local.lock').open('a')
+deadline=time.monotonic()+60
+while True:
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('client-local.lock unavailable')
+        time.sleep(.2)
+s=requests.Session(); s.trust_env=False; s.headers['Referer']=base+'/'
+r=s.post(base+'/api/v2/auth/login',data={'username':client.get('username',urllib.parse.unquote(u.username or '')),'password':client.get('password',urllib.parse.unquote(u.password or ''))},timeout=10); r.raise_for_status()
+import subprocess
 G=1<<30
 floor=max(1024*G,a.retain_bytes)
-lock=Path(a.config).with_name('client-local.lock').open('a')
-fcntl.flock(lock,fcntl.LOCK_EX)
 def get(path,**params):
     response=s.get(base+'/api/v2/'+path,params=params,timeout=25)
     response.raise_for_status()

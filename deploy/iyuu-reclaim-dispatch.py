@@ -106,6 +106,7 @@ def read_inventory(config_path, client_name=DEFAULT_CLIENT):
     client = load_local_client(config_path, client_name)
     with requests.Session() as session:
         session.trust_env = False
+        session.headers["Referer"] = client["base"].split("api/v2/", 1)[0]
         login = session.post(client["base"] + "auth/login",
                              data={"username": client["username"],
                                    "password": client["password"]},

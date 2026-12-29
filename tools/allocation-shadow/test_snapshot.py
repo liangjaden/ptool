@@ -25,6 +25,7 @@ class AllocationTest(unittest.TestCase):
     def test_only_active_qbittorrent_contributes_to_headroom(self):
         requests = MagicMock()
         session = requests.Session.return_value.__enter__.return_value
+        session.headers = {}
         session.post.return_value.status_code = 200
         session.post.return_value.text = "Ok."
         session.get.return_value.json.return_value = {
@@ -41,6 +42,15 @@ class AllocationTest(unittest.TestCase):
         self.assertEqual(data["active_client"], {"name": "local", "type": "qbittorrent"})
         self.assertEqual(data["other_clients"], {})
         self.assertEqual(data["headroom_after_visible_clients_before_unseen_bytes"], 4 * 2**30)
+        self.assertEqual(session.headers["Referer"], "http://localhost:8080/")
+
+    def test_client_lock_is_released_after_observation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ptool.toml"
+            with snapshot.client_lock(config, timeout=0.1):
+                pass
+            with snapshot.client_lock(config, timeout=0.1):
+                pass
 
     def test_review_order_excludes_official_and_respects_slot_and_floor(self):
         data = dict(pools={"hh": {"ordinary_brush": {"logical_bytes": 12},
