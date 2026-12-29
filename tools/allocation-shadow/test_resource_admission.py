@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import time
@@ -64,9 +66,12 @@ class AdmissionTest(unittest.TestCase):
                                    volume="data", site="mteam", purpose="ordinary-brush",
                                    bytes=100, ttl=600, selector_category="_brush",
                                    selector_tags="site:mteam", require_site_enabled=True)
+            output = io.StringIO()
             with mock.patch.object(resource_admission.Path, "glob", return_value=[]):
-                with self.assertRaises(resource_admission.LeaseError):
-                    resource_admission.reserve(args)
+                with contextlib.redirect_stdout(output):
+                    with self.assertRaises(resource_admission.LeaseError):
+                        resource_admission.reserve(args)
+            self.assertEqual(output.getvalue().count('"event": "hold"'), 1)
             self.assertIn('"event": "hold_site_gate"',
                           (folder / "audit.jsonl").read_text())
 

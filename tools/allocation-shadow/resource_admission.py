@@ -171,6 +171,8 @@ def reserve(args):
                                               "reason": "site_executor_not_enabled"})
                 print(json.dumps({"event": "hold", "reason": "site_executor_not_enabled"}, sort_keys=True))
                 raise LeaseError("site executor is not enabled")
+        except LeaseError:
+            raise
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             append_audit(args.audit_log, {"event": "hold_site_gate",
                                           "site": args.site, "reason": "invalid_allocation_shadow"})
