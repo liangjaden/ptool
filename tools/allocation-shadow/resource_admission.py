@@ -157,7 +157,7 @@ def reserve(args):
             append_audit(args.audit_log, {"event": "hold_site_gate",
                                           "site": args.site, "reason": "missing_allocation_shadow"})
             print(json.dumps({"event": "hold", "reason": "missing_allocation_shadow"}, sort_keys=True))
-            return
+            raise LeaseError("site executor is not enabled: missing allocation shadow")
         try:
             plan = json.loads(reports[-1].read_text())
             age = int(time.time()) - int(plan["observed_at"])
@@ -170,12 +170,12 @@ def reserve(args):
                                               "site": args.site,
                                               "reason": "site_executor_not_enabled"})
                 print(json.dumps({"event": "hold", "reason": "site_executor_not_enabled"}, sort_keys=True))
-                return
+                raise LeaseError("site executor is not enabled")
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             append_audit(args.audit_log, {"event": "hold_site_gate",
                                           "site": args.site, "reason": "invalid_allocation_shadow"})
             print(json.dumps({"event": "hold", "reason": "invalid_allocation_shadow"}, sort_keys=True))
-            return
+            raise LeaseError("site executor is not enabled: invalid allocation shadow")
     selector_tags = sorted({item.strip() for item in args.selector_tags.split(",") if item.strip()})
     with client_lock(args.config, args.lock_timeout):
         cfg = load_config(args.config)

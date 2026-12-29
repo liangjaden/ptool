@@ -2,6 +2,7 @@ import json
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +53,22 @@ class AdmissionTest(unittest.TestCase):
                                    selector_tags="site:audiences")
             with self.assertRaises(resource_admission.CapacityError):
                 resource_admission.reserve(args)
+
+    def test_required_site_gate_fails_closed_for_systemd_execstartpre(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            config, cache, _ = self.write_fixture(folder)
+            args = SimpleNamespace(config=config, cache=cache, db=folder / "leases.db",
+                                   audit_log=folder / "audit.jsonl", max_age=900,
+                                   lock_timeout=1, lease_id="a", owner="brush",
+                                   volume="data", site="mteam", purpose="ordinary-brush",
+                                   bytes=100, ttl=600, selector_category="_brush",
+                                   selector_tags="site:mteam", require_site_enabled=True)
+            with mock.patch.object(resource_admission.Path, "glob", return_value=[]):
+                with self.assertRaises(resource_admission.LeaseError):
+                    resource_admission.reserve(args)
+            self.assertIn('"event": "hold_site_gate"',
+                          (folder / "audit.jsonl").read_text())
 
     def test_reconcile_releases_completed_task(self):
         with tempfile.TemporaryDirectory() as tmp:
