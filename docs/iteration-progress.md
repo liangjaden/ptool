@@ -232,3 +232,11 @@ IYUU 已将已确认 mismatch 的保护复核改成独立的 10 分钟时钟。�
 当前共享 qB 库存约 17,210 个任务，缓存完整且自然刷新。Audiences 只读官种核算为 184 个活跃完整任务、约 2.23 TB，已达到 2 TiB 承诺下限。全局容量仍为 `capacity_available`，压力为零，`release_allowed=false`，回收候选为空，动态官保、官保、IYUU 和普通刷流没有批量迁移或删除。
 
 下一步保持只读/小批准入。动态官保与官保的全局执行接入仍需新鲜站点规则证据和独立回收验证后再打开。新增站点继续沿用 CookieCloud 导入后的 assessment 状态和考核门禁，不自动下载或绕过资源租约。
+
+### 2026-12-29 全局规划第四阶段：租约生命周期和 hold 表现收敛
+
+自然调度复核发现固定 lease ID 在完成后被标记为 `released`，下一轮重新申请会错误地视为冲突，导致 HDHome/UBits 后续轮次停在准入前。现在同一 owner、volume、site、purpose 的 released/expired lease 可以安全复用，身份不同仍拒绝。UBits 21:30 自然周期已验证复用成功，考核按现有速率和最小任务条件安全 hold，没有新增任务。
+
+资源租约 drop-in 已从 `ExecStartPre` 改为 `ExecCondition`。准入失败继续阻断写入，但 systemd 将其记录为 skipped，避免把容量不足或站点证据不足误报为服务故障。M-Team 现场验证已按该方式跳过，qB 和物理文件均未改变。
+
+Audiences 达到官种下限后，调度器现在先用完整本地核算判断 floor，直接跳过补位和站点访问。21:37 周期仅读取共享库存并结束，未再次申请租约。临时租约仍由 reconciler 按 grace 释放。
