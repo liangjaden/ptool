@@ -74,6 +74,28 @@ class Schedule(unittest.TestCase):
         self.assertTrue(iyuu.mismatch_review_due({"mismatch_review_pending": True,
                                                   "recovery_started_at": 300}, now))
 
+    def test_due_mismatch_is_not_suppressed_by_same_day_review_marker(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            iyuu.DIR = root
+            iyuu.INITIAL = root / "missing-initial.log"
+            today = str(dt.date.today())
+            iyuu.write("schedule.json", json.dumps({
+                "attempt": today, "review": today, "mismatch_review_pending": True,
+                "mismatch_review_due": 1, "backlog": {}, "holds": []
+            }))
+            db = iyuu.store()
+            with mock.patch.object(iyuu, "live", return_value=False), \
+                    mock.patch.object(iyuu, "rows", return_value=[]), \
+                    mock.patch.object(iyuu, "start_recovery") as start:
+                iyuu.cycle(db)
+                start.assert_called_once()
+            state = iyuu.load("schedule.json")
+            self.assertGreater(state["mismatch_review_due"], 1)
+            self.assertIn("mismatch保护复核已安排", state["result"])
+            db.close()
+
     def test_stats(self):
         with tempfile.TemporaryDirectory() as tmp:
             iyuu.DIR=pathlib.Path(tmp)

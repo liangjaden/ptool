@@ -437,7 +437,11 @@ def cycle(db, preview=False):
     if preview or action=="wait":
         return
     review_due=0<state.get("review_due",0)<=time.time()
-    if action=="review" and state.get("review")==today and not review_due:
+    # A same-day ordinary review marker must not suppress the independent
+    # mismatch clock.  The latter can become due after the daily review has
+    # already completed.
+    mismatch_due_now = mismatch_review_due(state, int(time.time()))
+    if action=="review" and state.get("review")==today and not review_due and not mismatch_due_now:
         return
     try:
         items = rows()
