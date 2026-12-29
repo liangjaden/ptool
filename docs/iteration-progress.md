@@ -200,3 +200,9 @@ Transmission 当前没有部署，`localhost:9091` 的拒绝连接是未接入�
 `deploy/install-ptool.py` 现在发布前强制检查 Linux ELF 格式及目标主机架构，新增跨平台产物拒绝测试。部署测试共 59 项通过。
 
 02:20 自然周期已验证修复后的保护复核入口可以正常执行，service 以成功状态结束。该轮只重检一条约 4.70 GB 历史 mismatch，仍为 `Pending held: confirmed mismatch`；任务保持暂停和零下载，`apply_review_pending=true` 继续有效。没有新增、恢复、删除或下载。
+
+### 2026-12-29 10:10 最新自然周期
+
+保护复核服务连续正常运行。10:10 自然周期重检一条约 293 MB 历史 mismatch，仍为 `Pending held: confirmed mismatch`；qB 当前仍有 9 条 `_xseed_pending`，`apply_review_pending=true`，没有恢复、下载或删除。qB 总任务数为 17116，未完成约 75.4 GiB，当前下载速度为 0。当天 IYUU metrics 的新增数为 0，最近增加的任务类别读数主要是 `official-seeding-hh`，因此不把总任务数相对旧快照的变化归因给 IYUU。
+
+容量影子仍为 `capacity_available`，可用空间约 1.98 TiB，未产生回收候选，回收审计继续为 `no_pressure`。IYUU 周期、保护复核、回收和容量影子定时器均正常，三个生产入口保持相同的 Linux x86-64 ELF SHA-256 `81fd3272aa869775391b0db9d200640cd15b901898f787b7fbf07934ac5ebc08`。
