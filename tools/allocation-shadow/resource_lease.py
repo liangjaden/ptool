@@ -95,16 +95,18 @@ class LeaseStore:
                 "SELECT owner, volume, site, purpose, bytes, state FROM resource_leases "
                 "WHERE lease_id=?", (lease_id,)).fetchone()
             if existing:
-                if existing[-1] != ACTIVE or tuple(existing[:4]) != (owner, volume, site, purpose):
+                if tuple(existing[:4]) != (owner, volume, site, purpose):
                     raise LeaseError("lease id already belongs to another reservation")
                 used = self.db.execute(
                     "SELECT COALESCE(SUM(bytes),0) FROM resource_leases "
                     "WHERE volume=? AND state=? AND lease_id<>?",
-                    (volume, ACTIVE, lease_id)).fetchone()[0]
+                    (volume, ACTIVE, lease_id) if existing[-1] == ACTIVE
+                    else (volume, ACTIVE, "")).fetchone()[0]
                 if capacity_bytes is not None and used + bytes > capacity_bytes:
                     raise CapacityError("resource lease capacity exceeded")
-                self.db.execute("UPDATE resource_leases SET bytes=?, created_at=?, expires_at=?, metadata=? "
-                                "WHERE lease_id=?", (bytes, now, expires, encoded, lease_id))
+                self.db.execute("UPDATE resource_leases SET bytes=?, created_at=?, expires_at=?, "
+                                "state=?, metadata=? WHERE lease_id=?",
+                                (bytes, now, expires, ACTIVE, encoded, lease_id))
                 self.db.commit()
                 return self.get(lease_id)
             used = self.db.execute(

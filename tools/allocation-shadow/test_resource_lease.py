@@ -38,6 +38,9 @@ class LeaseTest(unittest.TestCase):
                 store.reserve("a", "brush", "data", 10, 60, now=1)
                 self.assertTrue(store.release("a", now=2))
                 self.assertFalse(store.release("a", now=2))
+                reopened = store.reserve("a", "brush", "data", 12, 60, now=3)
+                self.assertEqual(reopened["state"], resource_lease.ACTIVE)
+                self.assertEqual(reopened["bytes"], 12)
                 with self.assertRaisesRegex(resource_lease.LeaseError, "another reservation"):
                     store.reserve("a", "other", "data", 10, 60, now=3)
 
