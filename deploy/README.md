@@ -50,7 +50,7 @@ IYUU 计划任务使用 `ptool-iyuu-718319b1861b`。在无限量双队列模式�
 
 快照写入采用临时文件、fsync 和原子替换。增量缺少完整基线、空闲空间字段异常或超过 15 分钟未更新时，容量影子直接失败并保持保护，不以空清单覆盖旧状态。首次上线顺序应为先安装并启用 `ptool-qb-inventory.timer`，确认快照连续成功，再启用使用 `--inventory-cache` 的容量影子服务。IYUU 和 Audiences 仍需后续改为读取同一快照，当前保留各自的分类和站点字段复核。
 
-容量影子同时读取 `/var/lib/ptool-allocation-shadow/resource-leases.db` 中的 active 租约。租约按 `lease_id` 幂等写入，带 owner、volume、site、purpose、字节数和过期时间，过期记录不会继续占用 headroom。`resource_admission.py reserve` 在共享库存新鲜且 headroom 足够时才允许写入服务启动，写入完成后由 `ptool-resource-lease-reconcile.timer` 按任务的类别、站点标签和 `added_on` 观察未完成字节，完成任务释放租约，仍在下载的任务缩小为实际占用。库存过期、任务标识缺失或容量不足时保持 hold，不回退为无租约写入。
+容量影子同时读取 `/var/lib/ptool-allocation-shadow/resource-leases.db` 中的 active 租约。租约按 `lease_id` 幂等写入，带 owner、volume、site、purpose、字节数和过期时间，过期记录不会继续占用 headroom。`resource_admission.py reserve` 在共享库存新鲜且 headroom 足够时才允许写入服务启动，写入完成后由 `ptool-resource-lease-reconcile.timer` 按任务的类别、站点标签和 `added_on` 观察未完成字节，完成任务释放租约，仍在下载的任务缩小为实际占用。库存过期、任务标识缺失或容量不足时保持 hold，不回退为无租约写入。systemd 写入服务使用 `ExecCondition` 接入该门禁，hold 会跳过服务且不被误报为执行失败。
 
 当前租约准入按生命周期顺序接入新人考核、保号/升级、Piggo 普通刷流和 M-Team 补池。IYUU `safe-cross-seed` 明确要求零下载和零 HR，因此不虚构下载租约，仍由 IYUU 的零下载审计和未确认写入门禁保护。官保与动态官保继续由各自执行器的站点证据和容量影子控制，接入时必须沿用同一 lease 接口。
 
