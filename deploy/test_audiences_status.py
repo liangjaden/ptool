@@ -114,6 +114,14 @@ class AudiencesTest(unittest.TestCase):
         self.assertTrue(needs([row, dict(row, progress=1, amount_left=0)], 1000))
         self.assertFalse(needs([dict(row, total_size=2151 << 30)], 1000))
 
+    def test_official_pool_floor_stops_refill_before_lease(self):
+        row = dict(hash="official", category=adapter["CATEGORY"],
+                   tags=", ".join(adapter["TAGS"]), state="stalledUP",
+                   progress=1, completed=2 << 40, total_size=2 << 40,
+                   tracker="https://t.audiences.me/announce", amount_left=0,
+                   dlspeed=0, added_on=100, last_activity=100)
+        self.assertFalse(adapter["needs_refill"]([row], 1000))
+
     def test_locked_guard_rechecks_and_never_stops_without_lock(self):
         import fcntl
         import tempfile

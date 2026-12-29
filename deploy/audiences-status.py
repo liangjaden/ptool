@@ -95,6 +95,13 @@ def guard_promotions(rows, now, api):
 
 
 def needs_refill(rows, now):
+    # The official pool commitment is a hard floor.  Once the local evidence
+    # already reaches it, do not reserve a new assessment lease or spend a
+    # site metadata request merely because the category has spare capacity.
+    required = ("hash", "category", "tags", "state", "total_size", "completed", "progress", "tracker")
+    if rows and all(all(key in row for key in required) for row in rows):
+        if report(rows)["gap_to_2_TiB_bytes"] == 0:
+            return False
     pending = [r for r in rows if r["progress"] < 1 or r["amount_left"] > 0]
     stalled = sum(r["state"] == "stalledDL" and r["dlspeed"] == 0
                   and "audiences-official" in set(map(str.strip, r["tags"].split(",")))
