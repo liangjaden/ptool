@@ -929,10 +929,12 @@ func printSnapshot(w io.Writer, s Snapshot, o Options) {
 			util.BytesSize(float64(p.Size)), retainedLimit, util.BytesSize(float64(p.FreeSize)), util.BytesSize(float64(o.FreePoolSize)), p.Downloading, o.MaxDownloading)
 	}
 	if o.Policy.OfficialPoolTarget > 0 {
-		official := officialPoolSize(s)
-		fmt.Fprintf(w, "Audiences official pool %s/%s; remaining floor %s\n",
-			util.BytesSize(float64(official)), util.BytesSize(float64(o.Policy.OfficialPoolTarget)),
-			util.BytesSize(float64(max(int64(0), o.Policy.OfficialPoolTarget-official))))
+		complete := officialPoolSize(s)
+		reserved := officialPoolReservedSize(s)
+		fmt.Fprintf(w, "Audiences official pool complete %s/%s; reserved %s; remaining floor %s\n",
+			util.BytesSize(float64(complete)), util.BytesSize(float64(o.Policy.OfficialPoolTarget)),
+			util.BytesSize(float64(reserved)),
+			util.BytesSize(float64(max(int64(0), o.Policy.OfficialPoolTarget-complete))))
 	}
 	if a.ReadyForBrush(s.Now) {
 		fmt.Fprintln(w, "Assessment delayed recheck passed; ordinary brush may handle new tasks; retained protection remains")

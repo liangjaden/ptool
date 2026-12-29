@@ -154,10 +154,33 @@ func InspectPool(torrents []*client.Torrent, siteName string, startsAt int64, po
 	return p
 }
 
-// officialPoolSize counts only the site-owned Audiences official pool. IYUU
+// officialPoolSize counts completed content in the site-owned Audiences
+// official pool. An in-flight task reserves space through InspectPool, but it
+// does not satisfy the site's seeding commitment until it is complete. IYUU
 // cross-seeds and other purpose-specific pools keep their own lifecycle and do
 // not satisfy an official seeding commitment.
 func officialPoolSize(s Snapshot) int64 {
+	if s.SiteName != "audiences" {
+		return 0
+	}
+	var size int64
+	for _, t := range s.Torrents {
+		if t == nil || t.Category != client.AssessmentCategoryPrefix+"audiences" ||
+			!slices.Contains(t.Tags, "audiences-official") {
+			continue
+		}
+		if !t.IsComplete() {
+			continue
+		}
+		size += max(int64(0), t.Size)
+	}
+	return size
+}
+
+// officialPoolReservedSize includes completed and in-flight official tasks.
+// It is a capacity diagnostic only. The completed pool remains authoritative
+// for the 2 TiB commitment.
+func officialPoolReservedSize(s Snapshot) int64 {
 	if s.SiteName != "audiences" {
 		return 0
 	}

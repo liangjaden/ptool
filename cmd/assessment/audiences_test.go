@@ -105,6 +105,20 @@ func TestAudiencesOfficialPoolFloorContinuesAfterAssessment(t *testing.T) {
 		t.Fatalf("completed assessment must refill the official pool floor: %+v", under)
 	}
 
+	partial := s
+	partial.Torrents = []*client.Torrent{{
+		Category:      "assessment-audiences",
+		Tags:          []string{"audiences-official"},
+		Size:          10 * GiB,
+		SizeTotal:     10 * GiB,
+		SizeCompleted: 0,
+		Meta:          map[string]int64{"astart": s.Assessment.StartsAt, "acharged": 0},
+	}}
+	partialPlan := requirePlan(t, partial, []*site.Torrent{candidate}, optionsFromPolicy(policy), 0)
+	if len(partialPlan.Candidates) != 1 || officialPoolSize(partial) != 0 || officialPoolReservedSize(partial) != 10*GiB {
+		t.Fatalf("in-flight official content must reserve space without satisfying the floor: %+v", partialPlan)
+	}
+
 	full := s
 	full.Torrents = []*client.Torrent{
 		{Category: "_iyuu", Tags: []string{"site:audiences"}, Size: 10 * (1 << 40), SizeTotal: 10 * (1 << 40), SizeCompleted: 10 * (1 << 40)},
