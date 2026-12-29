@@ -154,6 +154,28 @@ func InspectPool(torrents []*client.Torrent, siteName string, startsAt int64, po
 	return p
 }
 
+// officialPoolSize counts only the site-owned Audiences official pool. IYUU
+// cross-seeds and other purpose-specific pools keep their own lifecycle and do
+// not satisfy an official seeding commitment.
+func officialPoolSize(s Snapshot) int64 {
+	if s.SiteName != "audiences" {
+		return 0
+	}
+	var size int64
+	for _, t := range s.Torrents {
+		if t == nil || t.Category != client.AssessmentCategoryPrefix+"audiences" ||
+			!slices.Contains(t.Tags, "audiences-official") {
+			continue
+		}
+		size += max(int64(0), t.Size)
+	}
+	return size
+}
+
+func officialPoolNeedsRefill(s Snapshot, o Options) bool {
+	return o.Policy.OfficialPoolTarget > 0 && officialPoolSize(s) < o.Policy.OfficialPoolTarget
+}
+
 type Snapshot struct {
 	Safety         *safetyDecision
 	Now            int64
@@ -289,8 +311,11 @@ func BuildPlan(s Snapshot, candidates []*site.Torrent, o Options, minDiskSpace i
 	switch {
 	case s.Assessment.HistoricalSnapshot && (s.SiteName == "hdhome" || s.SiteName == "ubits"):
 		p.Reason = "live assessment data unavailable"
-	case s.Assessment.Complete():
+	case s.Assessment.Complete() && !officialPoolNeedsRefill(s, o):
 		p.Reason = "assessment targets met; retain all torrents until explicitly released"
+		if o.Policy.OfficialPoolTarget > 0 {
+			p.Reason = "assessment targets met; official pool target reached; retain all torrents until explicitly released"
+		}
 	case s.Now < s.Assessment.StartsAt:
 		p.Reason = "assessment has not started"
 	case s.Now >= s.Assessment.EndsAt:
@@ -360,7 +385,7 @@ func BuildPlan(s Snapshot, candidates []*site.Torrent, o Options, minDiskSpace i
 		}
 		if t.DownloadMultiplier == 0 &&
 			(p.Pool.FreeSize+t.Size > o.FreePoolSize ||
-				!needsSeedingPool(s.Assessment)) {
+				!needsSeedingPool(s.Assessment) && !officialPoolNeedsRefill(s, o)) {
 			continue
 		}
 		if t.DownloadMultiplier == 1 && (p.RemainingTarget <= 0 || t.Size > p.ChargedBudget) {

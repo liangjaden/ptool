@@ -15,7 +15,9 @@ class AudiencesTest(unittest.TestCase):
             self.assertEqual(adapter["report"]([{**row, **change}])["active_bytes"], 0)
         result = adapter["report"]([row, row])
         self.assertEqual(result["gap_to_2_TiB_bytes"], (2 << 40) - 100)
-        self.assertFalse(result["site_verified"])
+        self.assertEqual(result["official_pool_target_bytes"], 2 << 40)
+        self.assertIsNone(result["site_verified"])
+        self.assertEqual(result["site_verification"], "delegated_to_ptool_assessment")
 
     def test_expiry_guard_only_stops_pinned_incomplete_trial(self):
         rows = [dict(hash="abc", category=adapter["CATEGORY"], tags=", ".join(adapter["TAGS"]),

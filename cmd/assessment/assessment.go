@@ -335,7 +335,7 @@ func executeAssessmentCycleWithUpgrade(ctx context.Context, w io.Writer, ci clie
 			}
 		}
 	}
-	if handled, err := continueAfterAssessment(ctx, w, ci, si, s, afterAssessment, dryRun, upgrade); handled || err != nil {
+	if handled, err := continueAfterAssessmentWithPolicy(ctx, w, ci, si, s, o, afterAssessment, dryRun, upgrade); handled || err != nil {
 		return err
 	}
 	if p.Reason != "no eligible candidates within free-pool, ratio, H&R and retained-space limits" {
@@ -927,6 +927,12 @@ func printSnapshot(w io.Writer, s Snapshot, o Options) {
 	} else {
 		fmt.Fprintf(w, "retained pool %s/%s, free pool %s/%s; incomplete=%d/%d\n",
 			util.BytesSize(float64(p.Size)), retainedLimit, util.BytesSize(float64(p.FreeSize)), util.BytesSize(float64(o.FreePoolSize)), p.Downloading, o.MaxDownloading)
+	}
+	if o.Policy.OfficialPoolTarget > 0 {
+		official := officialPoolSize(s)
+		fmt.Fprintf(w, "Audiences official pool %s/%s; remaining floor %s\n",
+			util.BytesSize(float64(official)), util.BytesSize(float64(o.Policy.OfficialPoolTarget)),
+			util.BytesSize(float64(max(int64(0), o.Policy.OfficialPoolTarget-official))))
 	}
 	if a.ReadyForBrush(s.Now) {
 		fmt.Fprintln(w, "Assessment delayed recheck passed; ordinary brush may handle new tasks; retained protection remains")

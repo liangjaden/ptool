@@ -44,8 +44,20 @@ func assessmentStage(s Snapshot) string {
 
 func continueAfterAssessment(ctx context.Context, w io.Writer, ci client.Client, si site.Site,
 	s Snapshot, mode string, preview bool, upgrade upgradeCycle) (bool, error) {
+	return continueAfterAssessmentWithPolicy(ctx, w, ci, si, s, Options{}, mode, preview, upgrade)
+}
+
+// continueAfterAssessmentWithPolicy keeps a site-defined official seeding
+// commitment ahead of the ordinary post-assessment handoff. Audiences must
+// reach its protected official pool floor before the scheduler may stop at the
+// completion hold or transition to ordinary brushing.
+func continueAfterAssessmentWithPolicy(ctx context.Context, w io.Writer, ci client.Client, si site.Site,
+	s Snapshot, o Options, mode string, preview bool, upgrade upgradeCycle) (bool, error) {
 	if err := validateAfterAssessment(mode); err != nil {
 		return false, err
+	}
+	if officialPoolNeedsRefill(s, o) {
+		return false, nil
 	}
 	if assessmentStage(s) != "upgrade" {
 		return false, nil

@@ -30,8 +30,12 @@ def report(rows):
             seen.add(key)
             size += row["total_size"]
     return dict(local_candidates=len(rows), active_official_tagged=len(seen),
-                active_bytes=size, gap_to_2_TiB_bytes=max(0, 2*TIB-size),
-                site_verified=False)
+                active_bytes=size, official_pool_target_bytes=2*TIB,
+                gap_to_2_TiB_bytes=max(0, 2*TIB-size),
+                # This adapter only observes qBittorrent. Site accounting is
+                # delegated to the ptool assessment command below.
+                site_verified=None,
+                site_verification="delegated_to_ptool_assessment")
 
 
 def guard_trial(rows, trial, now, api):

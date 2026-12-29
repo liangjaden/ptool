@@ -100,7 +100,7 @@ func isNicePTDomain(domain string) bool {
 func (npclient *Site) GetAssessmentPolicy() (site.AssessmentPolicy, error) {
 	switch npclient.assessmentSiteKind() {
 	case "audiences":
-		return site.AssessmentPolicy{MinTorrentSize: 512 << 20, MaxTorrentSize: 80 << 30, FreePoolSize: 2151 << 30, MaxDiskSize: 2151 << 30, MaxTorrents: 500, MaxDownloading: 4, MaxOpenHR: 6, RequiresHnR: true, MinRatio: 1.2, UploadLimit: 12000000, LocalHRSeedSeconds: 48 * 3600, LocalHRRatio: 1, MinPromotionSeconds: 12 * 3600, DeadlineBufferSeconds: 24 * 3600}, nil
+		return site.AssessmentPolicy{MinTorrentSize: 512 << 20, MaxTorrentSize: 80 << 30, FreePoolSize: 2151 << 30, MaxDiskSize: 2151 << 30, OfficialPoolTarget: 2 << 40, MaxTorrents: 500, MaxDownloading: 4, MaxOpenHR: 6, RequiresHnR: true, MinRatio: 1.2, UploadLimit: 12000000, LocalHRSeedSeconds: 48 * 3600, LocalHRRatio: 1, MinPromotionSeconds: 12 * 3600, DeadlineBufferSeconds: 24 * 3600}, nil
 	case "ubits":
 		return site.AssessmentPolicy{
 			MinTorrentSize: 512 << 20, MaxTorrentSize: 32 << 30,

@@ -111,15 +111,13 @@ func audiencesSnapshot(doc *goquery.Document, uid string, now int64) (*site.Asse
 	bad := errors.New("incomplete Audiences assessment snapshot")
 	text := audiencesText(doc)
 	joined := regexp.MustCompile(`加入日期[：: ]+([0-9-]+ [0-9:]+)`).FindAllStringSubmatch(text, -1)
-	traffic := regexp.MustCompile(`传输与时间\s*上传量\s*([0-9,.]+\s*[KMGT]i?B)\s*下载量\s*([0-9,.]+\s*[KMGT]i?B)`).FindAllStringSubmatch(text, -1)
-	if len(joined) != 1 || len(traffic) != 1 || p.UploadRemainingBytes > 68<<30 || p.PointsRemaining > 5555 {
-		return nil, nil, nil, fmt.Errorf("%w (dates=%d traffic=%d)", bad, len(joined), len(traffic))
+	up, down, trafficErr := parseAudiencesAccountTraffic(doc)
+	if len(joined) != 1 || trafficErr != nil || p.UploadRemainingBytes > 68<<30 || p.PointsRemaining > 5555 {
+		return nil, nil, nil, fmt.Errorf("%w (dates=%d traffic=%t)", bad, len(joined), trafficErr == nil)
 	}
 	tz := time.FixedZone("CST", 8*3600)
 	start, e1 := time.ParseInLocation("2006-01-02 15:04:05", joined[0][1], tz)
 	end, e2 := time.ParseInLocation("2006-01-02 15:04", p.Deadline, tz)
-	up, e3 := parseAssessmentTraffic(traffic[0][1])
-	down, e4 := parseAssessmentTraffic(traffic[0][2])
 	// Audiences shows three counters, not the ban threshold. The site's
 	// published download H&R threshold is ten. Require review for any open counter.
 	link := doc.Find(`#nav_block a[href="myhr.php"]`)
@@ -127,11 +125,35 @@ func audiencesSnapshot(doc *goquery.Document, uid string, now int64) (*site.Asse
 		return nil, nil, nil, errors.New("Audiences H&R requires review")
 	}
 	h := &site.AssessmentHnR{Limit: 10, UpdatedAt: now}
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || !end.After(start) {
-		return nil, nil, nil, fmt.Errorf("%w (date=%t deadline=%t upload=%t download=%t)", bad, e1 != nil, e2 != nil, e3 != nil, e4 != nil)
+	if e1 != nil || e2 != nil || !end.After(start) {
+		return nil, nil, nil, fmt.Errorf("%w (date=%t deadline=%t traffic=%t)", bad, e1 != nil, e2 != nil, trafficErr != nil)
 	}
 	passed := false
 	a := &site.Assessment{Name: "Audiences 新人考核", StartsAt: start.Unix(), EndsAt: end.Unix(), UpdatedAt: now, UploadedRequired: 68 << 30, Uploaded: (68 << 30) - p.UploadRemainingBytes, BonusRequired: 5555, Bonus: 5555 - p.PointsRemaining, ReportedPassed: &passed}
 	a.Requirements = []site.AssessmentRequirement{{Key: site.AssessmentRequirementUpload, Required: float64(a.UploadedRequired), Current: float64(a.Uploaded)}, {Key: site.AssessmentRequirementBonus, Required: a.BonusRequired, Current: a.Bonus}}
 	return a, h, &site.Status{UserUploaded: up, UserDownloaded: down}, nil
+}
+
+// parseAudiencesAccountTraffic reads the account-wide counters from the
+// profile page. The listing page has several similarly named counters, so the
+// generic NexusPHP info-block parser can become ambiguous even while the
+// profile page remains authoritative.
+func parseAudiencesAccountTraffic(doc *goquery.Document) (int64, int64, error) {
+	if doc == nil {
+		return 0, 0, errors.New("Audiences profile has no document")
+	}
+	text := audiencesText(doc)
+	traffic := regexp.MustCompile(`传输与时间\s*上传量\s*([0-9,.]+\s*[KMGT]i?B)\s*下载量\s*([0-9,.]+\s*[KMGT]i?B)`).FindAllStringSubmatch(text, -1)
+	if len(traffic) != 1 {
+		return 0, 0, errors.New("Audiences account traffic counters are missing or ambiguous")
+	}
+	up, err := parseAssessmentTraffic(traffic[0][1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("Audiences upload counter is invalid: %w", err)
+	}
+	down, err := parseAssessmentTraffic(traffic[0][2])
+	if err != nil {
+		return 0, 0, fmt.Errorf("Audiences download counter is invalid: %w", err)
+	}
+	return up, down, nil
 }

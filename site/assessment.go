@@ -188,10 +188,14 @@ var ErrAssessmentUnsupported = errors.New("assessment adapter is not supported f
 // AssessmentPolicy contains a site's admission limits and conservative local
 // guards. It does not authorize removing, pausing or releasing retained tasks.
 type AssessmentPolicy struct {
-	MinTorrentSize        int64
-	MaxTorrentSize        int64
-	FreePoolSize          int64
-	MaxDiskSize           int64
+	MinTorrentSize int64
+	MaxTorrentSize int64
+	FreePoolSize   int64
+	MaxDiskSize    int64
+	// OfficialPoolTarget is an optional retained-pool floor for site-defined
+	// official seeding commitments. It is independent of newcomer completion
+	// and never authorizes deletion or release of other lifecycle pools.
+	OfficialPoolTarget    int64
 	MaxTorrents           int
 	MaxDownloading        int
 	MaxOpenHR             int
@@ -207,6 +211,7 @@ type AssessmentPolicy struct {
 func (policy AssessmentPolicy) Validate() error {
 	if policy.MinTorrentSize <= 0 || policy.MaxTorrentSize < policy.MinTorrentSize ||
 		policy.FreePoolSize < 0 || policy.MaxDiskSize < policy.MinTorrentSize || policy.MaxDiskSize < policy.FreePoolSize ||
+		policy.OfficialPoolTarget < 0 || policy.OfficialPoolTarget > policy.MaxDiskSize ||
 		policy.MaxTorrents <= 0 || policy.MaxDownloading <= 0 || policy.MaxOpenHR < 0 ||
 		policy.RequiresHnR && policy.MaxOpenHR == 0 || policy.MinRatio <= 0 ||
 		math.IsNaN(policy.MinRatio) || math.IsInf(policy.MinRatio, 0) || policy.UploadLimit <= 0 ||

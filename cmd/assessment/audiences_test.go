@@ -1,6 +1,7 @@
 package assessment
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/sagan/ptool/client"
@@ -79,4 +80,38 @@ func TestAudiencesTrial(t *testing.T) {
 	}
 	s.Account.UserDownloaded = 1
 	check(0)
+}
+
+func TestAudiencesOfficialPoolFloorContinuesAfterAssessment(t *testing.T) {
+	s := planTestSnapshot()
+	s.SiteName = "audiences"
+	s.Assessment.Requirements = []site.AssessmentRequirement{
+		{Key: site.AssessmentRequirementUpload, Required: 68 * float64(GiB), Current: 68 * float64(GiB)},
+		{Key: site.AssessmentRequirementBonus, Required: 5555, Current: 5555},
+	}
+	s.Account.UserUploaded = 100 * GiB
+	s.MatchesTracker = func(domain, base string) bool { return domain == "t.audiences.me" || base == "audiences.me" }
+	adapter := &nexusphp.Site{SiteConfig: &config.SiteConfigStruct{Url: "https://audiences.me/"}}
+	policy, err := adapter.GetAssessmentPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := planTestCandidate("audiences.42", 5*GiB, false)
+	candidate.Tags = []string{"audiences-official"}
+	candidate.HasHnR = false
+	candidate.DiscountEndTime = s.Now + 24*3600
+	under := requirePlan(t, s, []*site.Torrent{candidate}, optionsFromPolicy(policy), 0)
+	if len(under.Candidates) != 1 || officialPoolSize(s) != 0 {
+		t.Fatalf("completed assessment must refill the official pool floor: %+v", under)
+	}
+
+	full := s
+	full.Torrents = []*client.Torrent{
+		{Category: "_iyuu", Tags: []string{"site:audiences"}, Size: 10 * (1 << 40), SizeTotal: 10 * (1 << 40), SizeCompleted: 10 * (1 << 40)},
+		{Category: "assessment-audiences", Tags: []string{"audiences-official"}, Size: policy.OfficialPoolTarget, SizeTotal: policy.OfficialPoolTarget, SizeCompleted: policy.OfficialPoolTarget},
+	}
+	met := requirePlan(t, full, []*site.Torrent{candidate}, optionsFromPolicy(policy), 0)
+	if len(met.Candidates) != 0 || !strings.Contains(met.Reason, "official pool target") || officialPoolSize(full) != policy.OfficialPoolTarget {
+		t.Fatalf("official floor must stop additions while excluding IYUU: %+v", met)
+	}
 }

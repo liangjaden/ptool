@@ -37,6 +37,16 @@ func TestAudiencesAssessmentSnapshot(t *testing.T) {
 	}
 }
 
+func TestAudiencesAccountTrafficProfileFallback(t *testing.T) {
+	profile := `<div id="nav_block"><a href="userdetails.php?id=123">user</a></div>
+传输与时间 上传量 1.25 TiB 下载量 2.5 GiB`
+	doc := newSiteAssessmentDoc(t, profile)
+	up, down, err := parseAudiencesAccountTraffic(doc)
+	if err != nil || up != int64(1.25*float64(1<<40)) || down != int64(2.5*float64(1<<30)) {
+		t.Fatalf("profile traffic fallback failed: up=%d down=%d err=%v", up, down, err)
+	}
+}
+
 func TestAudiencesCandidates(t *testing.T) {
 	const page = `<div id="nav_block"><span class="nowrap"><a href="userdetails.php?id=123">name</a></span></div>
  <table><tr><td class="torrents-box"><a class="torrent-title-link" href="details.php?id=19&amp;hit=1">title</a>

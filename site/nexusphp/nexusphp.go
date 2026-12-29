@@ -576,9 +576,24 @@ func (npclient *Site) sync() error {
 		uploaded, downloaded, err := parseAssessmentAccountTraffic(html, infoTxt,
 			npclient.SiteConfig.SelectorUserInfoUploaded, npclient.SiteConfig.SelectorUserInfoDownloaded)
 		if err != nil {
-			return err
+			// Audiences' listing header can contain multiple upload/download
+			// labels. Its profile page has one account-wide traffic pair and is
+			// the authoritative fallback for the generic status command.
+			if npclient.assessmentSiteKind() != "audiences" {
+				return err
+			}
+			profile, profileErr := npclient.getAssessmentPage("userdetails.php?id=" + npclient.SiteConfig.AssessmentUID)
+			if profileErr != nil {
+				return err
+			}
+			uploaded, downloaded, profileErr := parseAudiencesAccountTraffic(profile)
+			if profileErr != nil {
+				return profileErr
+			}
+			siteStatus.UserUploaded, siteStatus.UserDownloaded = uploaded, downloaded
+		} else {
+			siteStatus.UserUploaded, siteStatus.UserDownloaded = uploaded, downloaded
 		}
-		siteStatus.UserUploaded, siteStatus.UserDownloaded = uploaded, downloaded
 	}
 
 	if npclient.SiteConfig.SelectorUserInfoUserName != "" {
