@@ -64,6 +64,16 @@ class Schedule(unittest.TestCase):
         state["review_due"] = int(now.timestamp()) + 600
         self.assertEqual(iyuu.plan(state,now,False),"wait")
 
+    def test_mismatch_review_has_its_own_due_clock(self):
+        now = 1000
+        self.assertFalse(iyuu.mismatch_review_due({}, now))
+        self.assertFalse(iyuu.mismatch_review_due({"mismatch_review_pending": True,
+                                                   "mismatch_review_due": 1100}, now))
+        self.assertTrue(iyuu.mismatch_review_due({"mismatch_review_pending": True,
+                                                  "mismatch_review_due": 900}, now))
+        self.assertTrue(iyuu.mismatch_review_due({"mismatch_review_pending": True,
+                                                  "recovery_started_at": 300}, now))
+
     def test_stats(self):
         with tempfile.TemporaryDirectory() as tmp:
             iyuu.DIR=pathlib.Path(tmp)

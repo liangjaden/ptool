@@ -358,6 +358,17 @@ def due_sites(state, now):
                   if v["until"] <= now and k not in state.get("holds",[]))
 
 
+def mismatch_review_due(state, now):
+    """Return true when the protected mismatch lane may run one more check."""
+    if not state.get("mismatch_review_pending"):
+        return False
+    due = state.get("mismatch_review_due")
+    if type(due) is not int or due <= 0:
+        started = state.get("recovery_started_at", 0)
+        due = started + REVIEW_INTERVAL if type(started) is int and started > 0 else 0
+    return due > 0 and now >= due
+
+
 def finish_apply(state, lines, result, selected, started, now):
     holds=set(state.get("holds",[]))
     for line in lines:
@@ -461,7 +472,7 @@ def cycle(db, preview=False):
                 if outcome == "confirmed_mismatch_only":
                     state.pop("apply_review_pending", None)
                     state["mismatch_review_pending"] = True
-                    state["review_due"] = int(time.time()) + REVIEW_INTERVAL
+                    state["mismatch_review_due"] = int(time.time()) + REVIEW_INTERVAL
                     state["review"] = today
                     save("未知写入已确认是 mismatch，保留保护并开放无关站点")
                     return
@@ -476,6 +487,21 @@ def cycle(db, preview=False):
         state["retry_at"] = int(time.time()) + REVIEW_INTERVAL
         state["review"] = today
         save("上轮未确认已复核，安排缓存重试")
+        return
+    # Confirmed mismatches remain paused and protected, but they still get a
+    # bounded natural recheck.  Keep this lane independent from the daily
+    # discovery review so unrelated safe cache work is not blocked and a
+    # same-day review marker cannot suppress every later mismatch check.
+    now_epoch = int(time.time())
+    if mismatch_review_due(state, now_epoch):
+        if live("ptool-iyuu-recover.service"):
+            state["mismatch_review_due"] = now_epoch + REVIEW_INTERVAL
+            save("mismatch保护复核进行中")
+            return
+        start_recovery(state)
+        state["mismatch_review_due"] = int(time.time()) + REVIEW_INTERVAL
+        state["review"] = today
+        save("mismatch保护复核已安排")
         return
     def run(args, suffix):
         with (DIR/(today+"-"+suffix+".log")).open("a") as f:
