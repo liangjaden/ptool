@@ -153,3 +153,14 @@ class AudiencesTest(unittest.TestCase):
             self.assertTrue(adapter["rate_hold"](path, 4999))
             self.assertFalse(adapter["rate_hold"](path, 5000))
             self.assertEqual(json.loads(path.read_text()), rate)
+
+    def test_writer_lease_is_requested_only_when_admission_succeeds(self):
+        import subprocess
+        run = adapter["reserve_writer_lease"].__globals__["subprocess"].run
+        try:
+            adapter["reserve_writer_lease"].__globals__["subprocess"].run = lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, '{"event":"reserved"}\n', '')
+            self.assertTrue(adapter["reserve_writer_lease"]())
+            adapter["reserve_writer_lease"].__globals__["subprocess"].run = lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, '', '')
+            self.assertFalse(adapter["reserve_writer_lease"]())
+        finally:
+            adapter["reserve_writer_lease"].__globals__["subprocess"].run = run

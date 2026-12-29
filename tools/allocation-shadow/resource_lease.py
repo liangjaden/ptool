@@ -95,10 +95,16 @@ class LeaseStore:
                 "SELECT owner, volume, site, purpose, bytes, state FROM resource_leases "
                 "WHERE lease_id=?", (lease_id,)).fetchone()
             if existing:
-                if existing[-1] != ACTIVE or tuple(existing[:5]) != (owner, volume, site, purpose, bytes):
+                if existing[-1] != ACTIVE or tuple(existing[:4]) != (owner, volume, site, purpose):
                     raise LeaseError("lease id already belongs to another reservation")
-                self.db.execute("UPDATE resource_leases SET expires_at=?, metadata=? "
-                                "WHERE lease_id=?", (expires, encoded, lease_id))
+                used = self.db.execute(
+                    "SELECT COALESCE(SUM(bytes),0) FROM resource_leases "
+                    "WHERE volume=? AND state=? AND lease_id<>?",
+                    (volume, ACTIVE, lease_id)).fetchone()[0]
+                if capacity_bytes is not None and used + bytes > capacity_bytes:
+                    raise CapacityError("resource lease capacity exceeded")
+                self.db.execute("UPDATE resource_leases SET bytes=?, created_at=?, expires_at=?, metadata=? "
+                                "WHERE lease_id=?", (bytes, now, expires, encoded, lease_id))
                 self.db.commit()
                 return self.get(lease_id)
             used = self.db.execute(
@@ -112,6 +118,50 @@ class LeaseStore:
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (lease_id, owner, volume, site, purpose, bytes, now, expires,
                  ACTIVE, encoded))
+            self.db.commit()
+            return self.get(lease_id)
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def resize(self, lease_id, bytes, *, capacity_bytes=None, now=None,
+               metadata=None):
+        """Adjust an active lease after a writer has been observed.
+
+        The identity and expiry of a lease stay unchanged.  Resizing is used
+        by the reconciler to replace a writer's upper bound with the actual
+        unfinished bytes seen in the validated qB inventory.
+        """
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise LeaseError("invalid lease id")
+        bytes = _integer(bytes, "lease bytes")
+        if capacity_bytes is not None:
+            capacity_bytes = _integer(capacity_bytes, "lease capacity", allow_zero=True)
+        now = int(time.time()) if now is None else _integer(now, "lease time", allow_zero=True)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._expire(now)
+            row = self.db.execute(
+                "SELECT volume, state FROM resource_leases WHERE lease_id=?",
+                (lease_id,)).fetchone()
+            if row is None or row[1] != ACTIVE:
+                raise LeaseError("active lease not found")
+            volume = row[0]
+            used = self.db.execute(
+                "SELECT COALESCE(SUM(bytes),0) FROM resource_leases "
+                "WHERE volume=? AND state=? AND lease_id<>?",
+                (volume, ACTIVE, lease_id)).fetchone()[0]
+            if capacity_bytes is not None and used + bytes > capacity_bytes:
+                raise CapacityError("resource lease capacity exceeded")
+            if metadata is None:
+                self.db.execute("UPDATE resource_leases SET bytes=? WHERE lease_id=?",
+                                (bytes, lease_id))
+            else:
+                if not isinstance(metadata, dict):
+                    raise LeaseError("invalid lease metadata")
+                encoded = json.dumps(metadata, ensure_ascii=False, sort_keys=True)
+                self.db.execute("UPDATE resource_leases SET bytes=?, metadata=? WHERE lease_id=?",
+                                (bytes, encoded, lease_id))
             self.db.commit()
             return self.get(lease_id)
         except Exception:
@@ -170,4 +220,20 @@ class LeaseStore:
                 "total_bytes": sum(item["bytes"] for item in by_volume.values()),
                 "total_count": sum(item["count"] for item in by_volume.values()),
                 "by_volume": by_volume}
+
+    def active(self, now=None):
+        """Return active leases after expiring any elapsed reservations."""
+        now = int(time.time()) if now is None else _integer(now, "active time", allow_zero=True)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._expire(now)
+            rows = self.db.execute(
+                "SELECT lease_id,owner,volume,site,purpose,bytes,created_at,expires_at,state,metadata "
+                "FROM resource_leases WHERE state=? ORDER BY created_at, lease_id",
+                (ACTIVE,)).fetchall()
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return [self._row(row) for row in rows]
 

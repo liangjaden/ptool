@@ -1,0 +1,13 @@
+[Unit]
+Description=Reconcile ptool writer resource leases from the shared qB inventory
+After=ptool-qb-inventory.service
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=HOME=/root
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/root/.config/ptool /var/lib/ptool-allocation-shadow /var/log/ptool
+ExecStart=/usr/bin/python3 -B /usr/local/lib/ptool-allocation-shadow/resource_admission.py reconcile --config /root/.config/ptool/ptool.toml --cache /var/lib/ptool-qb-inventory/inventory.json --db /var/lib/ptool-allocation-shadow/resource-leases.db --audit-log /var/log/ptool/resource-admission.jsonl
+TimeoutStartSec=90

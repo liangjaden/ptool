@@ -4,6 +4,7 @@ import ast
 import json
 import fcntl
 import os
+import subprocess
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -102,6 +103,24 @@ def needs_refill(rows, now):
     return (len(pending) < min(6, 4 + stalled) and len(rows) < 500
             and sum(r["amount_left"] for r in pending) + (512 << 20) <= 128 << 30
             and sum(r["total_size"] for r in rows) + (512 << 20) <= 2151 << 30)
+
+
+def reserve_writer_lease():
+    """Reserve the bounded assessment window only after local demand checks."""
+    command = ["/usr/bin/python3", "-B",
+               "/usr/local/lib/ptool-allocation-shadow/resource_admission.py", "reserve",
+               "--config", "/root/.config/ptool/ptool.toml",
+               "--lease-id", "writer-audiences-assessment", "--owner", "assessment",
+               "--site", "audiences", "--purpose", "newcomer-assessment",
+               "--bytes", str(128 * (1 << 30)), "--ttl", "1800",
+               "--selector-category", CATEGORY, "--selector-tags", "site:audiences"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    if result.stdout.strip():
+        print(result.stdout.strip(), flush=True)
+    if result.returncode:
+        print("Resource admission hold: assessment lease unavailable", flush=True)
+        return False
+    return True
 
 
 def guard_locked(rows, trials, api, path, wait=90):
@@ -245,6 +264,8 @@ def main():
             return
         if not needs_refill(rows, time.time()):
             print("Local capacity full; skipping assessment and client lock")
+            return
+        if not reserve_writer_lease():
             return
         binary = "/usr/local/bin/ptool-audiences"
         os.execv(binary, [binary, "--config", "/root/.config/ptool/ptool.toml",

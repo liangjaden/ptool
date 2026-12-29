@@ -50,3 +50,24 @@ class LeaseTest(unittest.TestCase):
                     store.reserve("a", "owner", "data", 0, 60)
                 self.assertEqual(store.active_summary()["total_count"], 0)
 
+    def test_same_identity_can_resize_without_bypassing_capacity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with resource_lease.LeaseStore(Path(folder) / "leases.db") as store:
+                store.reserve("a", "brush", "data", 80, 60, site="mteam",
+                              purpose="ordinary", capacity_bytes=100, now=1)
+                store.reserve("a", "brush", "data", 40, 60, site="mteam",
+                              purpose="ordinary", capacity_bytes=100, now=2)
+                self.assertEqual(store.active_summary(now=2)["total_bytes"], 40)
+                with self.assertRaises(resource_lease.CapacityError):
+                    store.resize("a", 101, capacity_bytes=100, now=3)
+                self.assertEqual(store.active(now=3)[0]["bytes"], 40)
+
+    def test_conflicting_identity_cannot_resize_existing_lease(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with resource_lease.LeaseStore(Path(folder) / "leases.db") as store:
+                store.reserve("a", "brush", "data", 10, 60, site="mteam",
+                              purpose="ordinary", now=1)
+                with self.assertRaises(resource_lease.LeaseError):
+                    store.reserve("a", "iyuu", "data", 10, 60, site="mteam",
+                                  purpose="ordinary", now=2)
+
