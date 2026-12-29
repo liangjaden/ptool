@@ -206,3 +206,13 @@ Transmission 当前没有部署，`localhost:9091` 的拒绝连接是未接入�
 保护复核服务连续正常运行。10:10 自然周期重检一条约 293 MB 历史 mismatch，仍为 `Pending held: confirmed mismatch`；qB 当前仍有 9 条 `_xseed_pending`，`apply_review_pending=true`，没有恢复、下载或删除。qB 总任务数为 17116，未完成约 75.4 GiB，当前下载速度为 0。当天 IYUU metrics 的新增数为 0，最近增加的任务类别读数主要是 `official-seeding-hh`，因此不把总任务数相对旧快照的变化归因给 IYUU。
 
 容量影子仍为 `capacity_available`，可用空间约 1.98 TiB，未产生回收候选，回收审计继续为 `no_pressure`。IYUU 周期、保护复核、回收和容量影子定时器均正常，三个生产入口保持相同的 Linux x86-64 ELF SHA-256 `81fd3272aa869775391b0db9d200640cd15b901898f787b7fbf07934ac5ebc08`。
+
+### 2026-12-29 全局规划第一阶段落地
+
+按磁盘与内存压力优先级推进了第一批公共层改造。新增 `ptool-qb-inventory` 快照服务和五分钟定时器，使用 qB `sync/maindata` 的 `rid` 增量，在本地物化完整任务清单。快照使用客户端共享锁、临时文件、fsync 和原子替换。快照不完整、空闲空间字段异常或超过 15 分钟未更新时，容量影子、IYUU 和 Audiences 进入保护状态，不回退为空清单。
+
+容量影子现在支持 SQLite 资源租约账本，按 owner、volume、site、purpose、字节数和过期时间计入 headroom。租约接入当前仍是只读影子计算，站点执行器尚未自动申请，避免在迁移期间改变现有写入节奏。
+
+IYUU 调度器已区分未知写入和已确认 mismatch。未知写入继续关闭整个 apply lane。复核日志确认只有 mismatch 时，相关任务继续暂停和零下载保护，同时允许无关站点进入后续缓存调度。Audiences 状态输出新增官种计入与未计入原因汇总，2 TiB 承诺只接受完整、活跃、标签完整且 Tracker 来源可信的任务。
+
+本批次新增部署与影子测试均通过。当前代码已完成本地验证，生产安装仍须按先启用库存快照、再切换容量影子、最后观察多个自然周期的顺序进行。没有在无法实时连接生产 qB 的环境中直接改动任务或服务。

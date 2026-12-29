@@ -1,5 +1,5 @@
 [Unit]
-Description=Hourly ptool allocation observation
+Description=Hourly ptool allocation observation from the shared qB inventory
 
 [Timer]
 OnCalendar=hourly

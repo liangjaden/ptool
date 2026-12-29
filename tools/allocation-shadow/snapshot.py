@@ -20,6 +20,11 @@ try:
 except ImportError:
     import tomli as tomllib
 
+try:
+    from resource_lease import LeaseStore
+except ImportError:  # pragma: no cover - direct production path has this module beside snapshot.py
+    LeaseStore = None
+
 
 def pool():
     return dict(tasks=0, logical_bytes=0, remaining_bytes=0, seeding=0,
@@ -86,6 +91,28 @@ def summarize(sync, sites, reserve):
         raise ValueError("unknown free space")
     return dict(pools=groups, total=total, free_bytes=free, reserve_bytes=reserve,
                 headroom_before_unseen_commitments_bytes=max(0, free - total["remaining_bytes"] - reserve))
+
+
+def load_inventory_cache(path, now=None, max_age=900):
+    """Load a complete qB snapshot and fail closed when it is stale."""
+    path = Path(path)
+    document = json.loads(path.read_text())
+    if document.get("schema_version") != 1 or document.get("full_update") is not True:
+        raise ValueError("incomplete qB inventory cache")
+    observed = document.get("observed_at")
+    if type(observed) is not int or observed < 0:
+        raise ValueError("invalid qB inventory cache timestamp")
+    now = int(time.time()) if now is None else now
+    if type(now) is not int or now < observed or now - observed > max_age:
+        raise ValueError("stale qB inventory cache")
+    server_state = document.get("server_state")
+    free = server_state.get("free_space_on_disk") if isinstance(server_state, dict) else None
+    if type(free) is not int or free < 0:
+        raise ValueError("qB inventory cache has unknown free space")
+    torrents = document.get("torrents")
+    if not isinstance(torrents, dict):
+        raise ValueError("invalid qB inventory cache torrents")
+    return document
 
 
 def read_qingwa(now):
@@ -289,8 +316,8 @@ def client_lock(config_path, timeout=60):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def snapshot(config_path, folder):
-    import requests
+def snapshot(config_path, folder, inventory_cache=None, inventory_cache_max_age=900,
+             lease_db=None):
     config = tomllib.loads(config_path.read_text())
     clients = [c for c in config["clients"] if c.get("name") == "local"]
     if len(clients) != 1 or clients[0].get("type") != "qbittorrent":
@@ -303,23 +330,46 @@ def snapshot(config_path, folder):
     if u.scheme not in {"https", "http"} or not u.hostname:
         raise ValueError("invalid client URL")
     base = urlunsplit((u.scheme, u.netloc.rsplit("@", 1)[-1], u.path.rstrip("/") + "/", "", ""))
-    with client_lock(config_path):
-        with requests.Session() as session:
-            session.trust_env = False
-            session.headers["Referer"] = base
-            response = session.post(base + "api/v2/auth/login", timeout=10, allow_redirects=False,
-                                    data={"username": client.get("username", unquote(u.username or "")),
-                                          "password": client.get("password", unquote(u.password or ""))})
-            if response.status_code != 200 or response.text.strip() != "Ok.":
-                raise ValueError("client authentication failed")
-            response = session.get(base + "api/v2/sync/maindata", params={"rid": 0},
-                                   timeout=35, allow_redirects=False)
-            response.raise_for_status()
-            data = summarize(response.json(), {s.get("name") or s["type"] for s in config["sites"]},
-                             int(reserve[1]) * 2**30)
+    site_names = {s.get("name") or s["type"] for s in config["sites"]}
+    reserve_bytes = int(reserve[1]) * 2**30
+    if inventory_cache is not None:
+        cached = load_inventory_cache(inventory_cache, max_age=inventory_cache_max_age)
+        data = summarize(cached, site_names, reserve_bytes)
+        data["inventory_source"] = dict(kind="shared_cache",
+                                         observed_at=cached["observed_at"],
+                                         rid=cached.get("rid"),
+                                         age_seconds=int(time.time()) - cached["observed_at"])
+    else:
+        import requests
+        with client_lock(config_path):
+            with requests.Session() as session:
+                session.trust_env = False
+                session.headers["Referer"] = base
+                response = session.post(base + "api/v2/auth/login", timeout=10, allow_redirects=False,
+                                        data={"username": client.get("username", unquote(u.username or "")),
+                                              "password": client.get("password", unquote(u.password or ""))})
+                if response.status_code != 200 or response.text.strip() != "Ok.":
+                    raise ValueError("client authentication failed")
+                response = session.get(base + "api/v2/sync/maindata", params={"rid": 0},
+                                       timeout=35, allow_redirects=False)
+                response.raise_for_status()
+                data = summarize(response.json(), site_names, reserve_bytes)
+        data["inventory_source"] = dict(kind="direct_qb_sync")
     data["active_client"] = {"name": client["name"], "type": client["type"]}
     data["other_clients"] = {}
     data["headroom_after_visible_clients_before_unseen_bytes"] = data["headroom_before_unseen_commitments_bytes"]
+    if lease_db is not None:
+        if LeaseStore is None:
+            raise ValueError("resource lease module unavailable")
+        with LeaseStore(lease_db) as leases:
+            data["resource_leases"] = leases.active_summary()
+    else:
+        data["resource_leases"] = {"observed_at": int(time.time()),
+                                    "total_bytes": 0, "total_count": 0,
+                                    "by_volume": {}}
+    data["headroom_after_visible_clients_before_unseen_bytes"] = max(
+        0, data["headroom_before_unseen_commitments_bytes"] -
+        data["resource_leases"]["total_bytes"])
     now = int(time.time())
     data.update(observed_at=now, qingwa=read_qingwa(now),
                 rule_snapshots=load_rule_snapshots("/var/lib/ptool/rules", now))
@@ -545,7 +595,11 @@ def global_allocation_plan(current, site_floor_count=1, pressure_headroom_bytes=
     remaining = total.get("remaining_bytes")
     if any(type(value) is not int or value < 0 for value in (free, reserve, remaining)):
         raise ValueError("incomplete allocation accounting")
-    headroom = free - reserve - remaining
+    leases = current.get("resource_leases") or {}
+    lease_reserved = leases.get("total_bytes", 0)
+    if type(lease_reserved) is not int or lease_reserved < 0:
+        raise ValueError("invalid resource lease accounting")
+    headroom = free - reserve - remaining - lease_reserved
     pressure = max(0, pressure_headroom_bytes - headroom)
     if pressure:
         mode = "pressure_review"
@@ -624,6 +678,8 @@ def global_allocation_plan(current, site_floor_count=1, pressure_headroom_bytes=
                 headroom_bytes=max(0, headroom), pressure_bytes=pressure,
                 release_allowed=release_allowed,
                 site_floor_count=site_floor_count,
+                reserved_lease_bytes=lease_reserved,
+                reserved_lease_count=leases.get("total_count", 0),
                 physical_release_requires_asset_check=True,
                 shared_content_policy="never_count_logical_release_as_physical",
                 max_release_batch_bytes=8 * 2**30,
@@ -634,9 +690,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--inventory-cache", type=Path,
+                        help="Use a validated shared qB inventory instead of a full API read")
+    parser.add_argument("--inventory-cache-max-age", type=int, default=900)
+    parser.add_argument("--lease-db", type=Path,
+                        help="Include active cross-module resource leases in capacity accounting")
     args = parser.parse_args()
     try:
-        current = snapshot(args.config, args.output)
+        if args.inventory_cache_max_age < 0:
+            raise ValueError("invalid inventory cache max age")
+        current = snapshot(args.config, args.output, args.inventory_cache,
+                           args.inventory_cache_max_age, args.lease_db)
         current["qingwa_observed_rates"] = rolling_progress(args.output, current)
         current["allocation"] = shadow_plan(current)
         current["global_allocation"] = global_allocation_plan(current)

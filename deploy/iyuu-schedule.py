@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 ROOT = Path("/root/.config/ptool")
 DIR = ROOT / "iyuu-scheduled"
 INITIAL = ROOT / "iyuu-20261223-200/full.log"
+CACHE = Path("/var/lib/ptool-qb-inventory/inventory.json")
+CACHE_MAX_AGE = 900
 BIN = "/usr/local/bin/ptool-iyuu-d6697d1f1759"
 BASE = [BIN, "iyuu", "xseed", "local", "--timeout", "45"]
 SCAN = BASE + ["--new-only", "--include-brush", "--min-torrent-size=-1",
@@ -27,6 +29,7 @@ TAGS = {"iyuu-managed", "iyuu-full-20261223", "iyuu-20261223-200"}
 ACTIVE = {"stalledUP", "uploading", "forcedUP"}
 HOLD = re.compile(r"AuthHold ([\w-]+)|from site ([\w-]+): .*?status[= ]40[13]\b", re.I)
 REVIEW_INTERVAL = 600
+RECOVERY_LOG = "recover.log"
 
 
 def split_tags(value):
@@ -51,8 +54,46 @@ def rows(track=False):
             time.sleep(3 * (attempt + 1))
 
 
+def read_cached_rows():
+    """Return the shared complete inventory, or None before cache rollout."""
+    if not CACHE.exists():
+        return None
+    document = json.loads(CACHE.read_text())
+    if document.get("schema_version") != 1 or document.get("full_update") is not True:
+        raise RuntimeError("shared qB inventory is incomplete")
+    observed = document.get("observed_at")
+    now = int(time.time())
+    if type(observed) is not int or observed < 0 or now < observed or now - observed > CACHE_MAX_AGE:
+        raise RuntimeError("shared qB inventory is stale")
+    torrents = document.get("torrents")
+    if not isinstance(torrents, dict):
+        raise RuntimeError("shared qB inventory is invalid")
+    return list(torrents.values())
+
+
 def read_rows(track=False):
     import requests
+    cached = read_cached_rows()
+    if cached is not None:
+        tasks = [t for t in cached if t.get("category") == "_iyuu" and
+                 TAGS.intersection(split_tags(t.get("tags", "")))]
+        if not track:
+            return tasks
+        with requests.Session() as q:
+            q.trust_env = False
+            conf = (ROOT / "ptool.toml").read_text()
+            block = next(b for b in re.split(r"(?m)^\[\[", conf)
+                         if re.search(r"""(?m)^name *= *['"]local['"]""", b))
+            def field(k):
+                return ast.literal_eval(re.search(r"(?m)^" + k + r" *= *(.*)", block)[1])
+            url = field("url").rstrip("/") + "/api/v2/"
+            q.trust_env = False
+            q.headers["Referer"] = url.split("api/v2/", 1)[0]
+            q.post(url + "auth/login", data=dict(username=field("username"),
+                                                  password=field("password")),
+                   timeout=(4, 30), allow_redirects=False).raise_for_status()
+            check_trackers(q, url, tasks)
+        return tasks
     conf = (ROOT / "ptool.toml").read_text()
     block = next(b for b in re.split(r"(?m)^\[\[", conf)
                  if re.search(r"""(?m)^name *= *['"]local['"]""", b))
@@ -155,6 +196,55 @@ def write(name, body):
 def load(name):
     path = DIR / name
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def recovery_log_offset():
+    path = DIR / RECOVERY_LOG
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def recovery_outcome(state):
+    """Classify only the newly observed protected recovery output.
+
+    Confirmed mismatches remain paused and do not authorize their own reuse.
+    They are a different state from an unknown previous write, which must keep
+    the whole apply lane closed until the client outcome is known.
+    """
+    path = DIR / RECOVERY_LOG
+    try:
+        offset = int(state.get("recovery_log_offset", 0))
+        size = path.stat().st_size
+        if offset < 0 or offset > size:
+            return "unknown"
+        with path.open(errors="replace") as stream:
+            stream.seek(offset)
+            lines = stream.readlines()
+    except (OSError, TypeError, ValueError):
+        return "unknown"
+    if not lines:
+        return "pending"
+    text = "\n".join(lines)
+    mismatch = any(marker in text for marker in (
+        "Pending held: confirmed mismatch",
+        "Pending held: prior mismatch",
+        "Pending held: prior mismatch cooldown="))
+    unsafe = any(marker in text for marker in (
+        "InventoryUnavailable", "BatchHold ", "pause is unconfirmed",
+        "Error:", "unknown; keep it paused", "failed to"))
+    if mismatch and not unsafe:
+        return "confirmed_mismatch_only"
+    return "unknown"
+
+
+def start_recovery(state):
+    """Record a log boundary before starting the only permitted recovery writer."""
+    state["recovery_log_offset"] = recovery_log_offset()
+    state["recovery_started_at"] = int(time.time())
+    write("schedule.json", json.dumps(state, ensure_ascii=False))
+    subprocess.run(["systemctl", "start", "--no-block", "ptool-iyuu-recover.service"], check=True)
 
 
 def show(db):
@@ -292,6 +382,7 @@ def finish_apply(state, lines, result, selected, started, now):
             # again.  A later cycle must inspect qB and let the protected
             # recovery worker settle any pending task first.
             state["apply_review_pending"] = True
+            state.pop("mismatch_review_pending", None)
             state["review_due"] = now + REVIEW_INTERVAL
         state["retry_at"]=now+REVIEW_INTERVAL if observation or (inventory and not blocked) else 0
         return False
@@ -366,12 +457,21 @@ def cycle(db, preview=False):
         # this phase and gets a fresh inventory on every review interval.
         if report["pending"]:
             if not live("ptool-iyuu-recover.service"):
-                subprocess.run(["systemctl", "start", "--no-block", "ptool-iyuu-recover.service"], check=True)
+                outcome = recovery_outcome(state)
+                if outcome == "confirmed_mismatch_only":
+                    state.pop("apply_review_pending", None)
+                    state["mismatch_review_pending"] = True
+                    state["review_due"] = int(time.time()) + REVIEW_INTERVAL
+                    state["review"] = today
+                    save("未知写入已确认是 mismatch，保留保护并开放无关站点")
+                    return
+                start_recovery(state)
             state["review_due"] = int(time.time()) + REVIEW_INTERVAL
             state["review"] = today
             save("上轮未确认，已安排保护复核")
             return
         state.pop("apply_review_pending")
+        state.pop("mismatch_review_pending", None)
         state.pop("review_due", None)
         state["retry_at"] = int(time.time()) + REVIEW_INTERVAL
         state["review"] = today
@@ -385,10 +485,11 @@ def cycle(db, preview=False):
             if any(t["state"].startswith("checking") for t in items):
                 state["review_due"]=int(time.time())+600
             else:
-                subprocess.run(["systemctl","start","--no-block","ptool-iyuu-recover.service"],check=True)
+                start_recovery(state)
                 state.pop("review_due",None)
         elif not report["pending"]:
             state.pop("review_due",None)
+            state.pop("mismatch_review_pending",None)
         state["review"]=today
         save("复核任务已检查")
     if action=="review":

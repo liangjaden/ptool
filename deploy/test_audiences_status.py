@@ -18,6 +18,22 @@ class AudiencesTest(unittest.TestCase):
         self.assertEqual(result["official_pool_target_bytes"], 2 << 40)
         self.assertIsNone(result["site_verified"])
         self.assertEqual(result["site_verification"], "delegated_to_ptool_assessment")
+        self.assertEqual(result["official_pool"]["counted_tasks"], 1)
+        self.assertEqual(result["official_pool"]["uncounted_reasons"]["duplicate_hash"]["tasks"], 1)
+
+    def test_official_pool_exposes_uncounted_reasons_without_counting_bytes(self):
+        row = dict(hash="abc", category=adapter["CATEGORY"], tags=", ".join(adapter["TAGS"]),
+                   state="stalledUP", progress=1, completed=100, total_size=100,
+                   tracker="https://t.audiences.me/announce")
+        rows = [dict(row, state="stoppedUP"), dict(row, tracker="https://other.invalid"),
+                dict(row, total_size=0, completed=0)]
+        pool = adapter["report"](rows)["official_pool"]
+        self.assertEqual(pool["counted_tasks"], 0)
+        self.assertEqual(pool["uncounted_tasks"], 3)
+        self.assertEqual(pool["uncounted_bytes"], 200)
+        self.assertEqual(pool["uncounted_reasons"]["not_active_seeding"]["tasks"], 1)
+        self.assertEqual(pool["uncounted_reasons"]["unverified_tracker"]["tasks"], 1)
+        self.assertEqual(pool["uncounted_reasons"]["invalid_size"]["tasks"], 1)
 
     def test_expiry_guard_only_stops_pinned_incomplete_trial(self):
         rows = [dict(hash="abc", category=adapter["CATEGORY"], tags=", ".join(adapter["TAGS"]),
@@ -32,6 +48,49 @@ class AudiencesTest(unittest.TestCase):
         self.assertFalse(calls)
         guard(rows, trial, 19000, api)
         self.assertEqual(calls, [("torrents/stop", {"hashes": "abc"})])
+
+    def test_shared_inventory_cache_filters_audiences_category(self):
+        import json
+        import time
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "inventory.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()), "server_state": {"free_space_on_disk": 1},
+                "torrents": {
+                    "a": {"hash": "a", "category": adapter["CATEGORY"], "tags": ""},
+                    "b": {"hash": "b", "category": "_iyuu", "tags": ""},
+                },
+            }))
+            globals_ = adapter["read_cached_rows"].__globals__
+            old = globals_["CACHE"]
+            globals_["CACHE"] = path
+            try:
+                rows = adapter["read_cached_rows"]()
+            finally:
+                globals_["CACHE"] = old
+            self.assertEqual([row["hash"] for row in rows], ["a"])
+
+    def test_stale_shared_inventory_cache_raises_hold(self):
+        import json
+        import time
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "inventory.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()) - adapter["CACHE_MAX_AGE"] - 1,
+                "server_state": {"free_space_on_disk": 1}, "torrents": {},
+            }))
+            globals_ = adapter["read_cached_rows"].__globals__
+            old = globals_["CACHE"]
+            globals_["CACHE"] = path
+            try:
+                with self.assertRaisesRegex(RuntimeError, "stale"):
+                    adapter["read_cached_rows"]()
+            finally:
+                globals_["CACHE"] = old
 
     def test_rolling_expiry(self):
         row = dict(hash="new", category=adapter["CATEGORY"], tags=", ".join(adapter["TAGS"]) +

@@ -44,6 +44,14 @@ IYUU 计划任务使用 `ptool-iyuu-718319b1861b`。在无限量双队列模式�
 
 只有源种完整、布局和分片规格相同、两边的分片数组长度均有效且摘要不同，才直接跳过。已观察到完整校验后确认停止、零下载且不完整的任务也会记录。记录保存在 iyuu.db 的 meta 表，键为 `xseed-mismatch:<客户端>:<源哈希>:<目标哈希>`。更换源或目标会重新评估。pending-only 复核每个自然周期最多重新检查一条既有 mismatch，失败后冷却 24 小时，避免单个组合永久占住门禁，同时继续保持暂停、零下载和完整路径校验。既有任务不会因记录被删除或恢复。状态页按当轮日志展示分流原因、重试和冲突计数。
 
+### 共享 qB 库存快照
+
+大任务量下不再让容量影子、IYUU 采样和站点观察器同时序列化全量 qB 清单。`ptool-qb-inventory.service` 使用与写入任务相同的 `client-local.lock`，维护 `/var/lib/ptool-qb-inventory/inventory.json`。首次运行取得完整 `sync/maindata`，后续使用 qB 的 `rid` 增量并在本地物化为完整快照。快照包含版本、观察时间、rid、服务器空闲空间和任务映射，不保存认证信息。
+
+快照写入采用临时文件、fsync 和原子替换。增量缺少完整基线、空闲空间字段异常或超过 15 分钟未更新时，容量影子直接失败并保持保护，不以空清单覆盖旧状态。首次上线顺序应为先安装并启用 `ptool-qb-inventory.timer`，确认快照连续成功，再启用使用 `--inventory-cache` 的容量影子服务。IYUU 和 Audiences 仍需后续改为读取同一快照，当前保留各自的分类和站点字段复核。
+
+容量影子同时读取 `/var/lib/ptool-allocation-shadow/resource-leases.db` 中的 active 租约。租约按 `lease_id` 幂等写入，带 owner、volume、site、purpose、字节数和过期时间，过期记录不会继续占用 headroom。当前接入只影响影子计算，尚未让任何站点执行器自动申请租约。后续迁移执行器时必须先申请租约，再提交 qB 写入，读回确认后释放或延长租约。
+
 ### 2026-12-24 IYUU 缓存续跑
 
 当前调度入口为 /usr/local/bin/ptool-iyuu-status，调用 ptool-iyuu-b24ae91a99ad。保留每日一次发现和每周完整扫描，已有积压时使用本地缓存及历史托管清单。调度计时器每 10 分钟检查，上一轮结束至少 30 分钟且有到期积压时进入 cache，cycle.lock 防止重复运行。单站连续 3 次失败后冷却 15、30、60 分钟，成功后重置。明确限流立即停止该站，遵守 Retry-After 和 Audiences 本地预算。授权异常由 schedule.json 的 holds 暂停。状态页的获取失败分类按当天日志汇总，积压记录按最近结束的批次展示。

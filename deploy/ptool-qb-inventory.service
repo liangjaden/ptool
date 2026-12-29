@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh the shared local qBittorrent inventory cache
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+StateDirectory=ptool-qb-inventory
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ExecStart=/usr/bin/python3 -B /usr/local/lib/ptool-qb-inventory/qb-inventory-cache.py --config /root/.config/ptool/ptool.toml --output /var/lib/ptool-qb-inventory/inventory.json --lock-timeout 60
+TimeoutStartSec=90

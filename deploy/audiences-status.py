@@ -12,26 +12,61 @@ from urllib.parse import urlsplit
 CATEGORY = "assessment-audiences"
 TAGS = {"site:audiences", "_retention", "nodel", "audiences-official"}
 TIB = 1 << 40
+CACHE = Path("/var/lib/ptool-qb-inventory/inventory.json")
+CACHE_MAX_AGE = 900
+
+
+def official_row_reason(row):
+    """Return the conservative accounting reason for one local task."""
+    tags = {t.strip() for t in str(row.get("tags", "")).split(",") if t.strip()}
+    if row.get("category") != CATEGORY:
+        return "wrong_category"
+    if not TAGS <= tags:
+        return "missing_required_tags"
+    if row.get("state") not in {"uploading", "stalledUP", "forcedUP"}:
+        return "not_active_seeding"
+    total = row.get("total_size")
+    completed = row.get("completed")
+    if type(total) is not int or total <= 0:
+        return "invalid_size"
+    if type(completed) is not int or row.get("progress") != 1 or completed < total:
+        return "incomplete"
+    if urlsplit(str(row.get("tracker", ""))).hostname not in {
+            "t.audiences.me", "tracker.cinefiles.info"}:
+        return "unverified_tracker"
+    if not str(row.get("hash", "")).strip():
+        return "missing_hash"
+    return "counted"
 
 
 def report(rows):
     seen = set()
     size = 0
+    uncounted_tasks = 0
+    uncounted_bytes = 0
+    reasons = {}
     for row in rows:
-        tags = {t.strip() for t in row["tags"].split(",")}
-        if row["category"] != CATEGORY or not TAGS <= tags:
-            continue
-        if row["state"] not in {"uploading", "stalledUP", "forcedUP"} or row["progress"] != 1:
-            continue
-        if urlsplit(row["tracker"]).hostname not in {"t.audiences.me", "tracker.cinefiles.info"}:
-            continue
-        key = row["hash"].lower()
-        if key and key not in seen and row["completed"] >= row["total_size"] > 0:
+        reason = official_row_reason(row)
+        key = str(row.get("hash", "")).strip().lower()
+        if reason == "counted" and key in seen:
+            reason = "duplicate_hash"
+        if reason == "counted":
             seen.add(key)
             size += row["total_size"]
+        else:
+            uncounted_tasks += 1
+            if reason != "duplicate_hash" and type(row.get("total_size")) is int and row["total_size"] > 0:
+                uncounted_bytes += row["total_size"]
+        bucket = reasons.setdefault(reason, {"tasks": 0, "bytes": 0})
+        bucket["tasks"] += 1
+        if reason != "duplicate_hash" and type(row.get("total_size")) is int and row["total_size"] > 0:
+            bucket["bytes"] += row["total_size"]
+    pool = dict(target_bytes=2*TIB, counted_tasks=len(seen), counted_bytes=size,
+                gap_bytes=max(0, 2*TIB-size), uncounted_tasks=uncounted_tasks,
+                uncounted_bytes=uncounted_bytes, uncounted_reasons=reasons)
     return dict(local_candidates=len(rows), active_official_tagged=len(seen),
                 active_bytes=size, official_pool_target_bytes=2*TIB,
-                gap_to_2_TiB_bytes=max(0, 2*TIB-size),
+                gap_to_2_TiB_bytes=max(0, 2*TIB-size), official_pool=pool,
                 # This adapter only observes qBittorrent. Site accounting is
                 # delegated to the ptool assessment command below.
                 site_verified=None,
@@ -111,25 +146,34 @@ def rate_hold(path, now):
     return False
 
 
-def main():
+def read_cached_rows():
+    """Read the shared qB inventory when it is fresh, otherwise hold."""
+    if not CACHE.exists():
+        return None
+    document = json.loads(CACHE.read_text())
+    if document.get("schema_version") != 1 or document.get("full_update") is not True:
+        raise RuntimeError("shared qB inventory is incomplete")
+    observed = document.get("observed_at")
+    now = int(time.time())
+    if type(observed) is not int or observed < 0 or now < observed or now - observed > CACHE_MAX_AGE:
+        raise RuntimeError("shared qB inventory is stale")
+    torrents = document.get("torrents")
+    if not isinstance(torrents, dict):
+        raise RuntimeError("shared qB inventory is invalid")
+    return [row for row in torrents.values() if row.get("category") == CATEGORY]
+
+
+def expiry_guard_needed(rows, trials, now):
+    due = []
+    guard_promotions(rows, now, lambda _, data: due.append(data))
+    for trial in trials:
+        guard_trial(rows, trial, now, lambda _, data: due.append(data))
+    return bool(due)
+
+
+def read_live_rows(values, args, trials):
     import requests
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--init", action="store_true", help="create missing category and tags")
-    parser.add_argument("--guard-trial", type=Path)
-    parser.add_argument("--schedule", action="store_true")
-    args = parser.parse_args()
-    if args.schedule and (args.init or not args.guard_trial):
-        parser.error("--schedule requires --guard-trial and excludes --init")
-    config = Path("/root/.config/ptool/ptool.toml").read_text()
-    block = config.split("[[clients]]", 1)[1].split("[[", 1)[0]
-    values = {}
-    for line in block.splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() in ("name", "type", "url", "username", "password"):
-            values[key.strip()] = ast.literal_eval(value.strip())
     base = values["url"].rstrip("/")
-    if (values["name"], values["type"], base) != ("local", "qbittorrent", "http://localhost:8085"):
-        raise SystemExit("Unexpected local client configuration")
     with requests.Session() as session:
         session.trust_env = False
         session.headers["Referer"] = base + "/"
@@ -154,16 +198,48 @@ def main():
                 raise SystemExit("Missing category or tags")
             rows = api("torrents/info", category=CATEGORY)
             if args.guard_trial:
-                trials = json.loads(args.guard_trial.read_text())
-                rows = guard_locked(rows, trials if isinstance(trials, list) else [trials], api,
+                rows = guard_locked(rows, trials, api,
                                     Path("/root/.config/ptool/client-local.lock"))
-            result = report(rows)
-            result["incomplete"] = [dict(state=r["state"], downloaded=r["downloaded"],
-                                         uploaded=r["uploaded"], progress=r["progress"],
-                                         tracker_active=bool(r["tracker"])) for r in rows if r["progress"] < 1]
-            print(json.dumps(result), flush=True)
+            return rows
         finally:
             api("auth/logout", {})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--init", action="store_true", help="create missing category and tags")
+    parser.add_argument("--guard-trial", type=Path)
+    parser.add_argument("--schedule", action="store_true")
+    args = parser.parse_args()
+    if args.schedule and (args.init or not args.guard_trial):
+        parser.error("--schedule requires --guard-trial and excludes --init")
+    config = Path("/root/.config/ptool/ptool.toml").read_text()
+    block = config.split("[[clients]]", 1)[1].split("[[", 1)[0]
+    values = {}
+    for line in block.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in ("name", "type", "url", "username", "password"):
+            values[key.strip()] = ast.literal_eval(value.strip())
+    base = values["url"].rstrip("/")
+    if (values["name"], values["type"], base) != ("local", "qbittorrent", "http://localhost:8085"):
+        raise SystemExit("Unexpected local client configuration")
+    trials = []
+    if args.guard_trial:
+        loaded = json.loads(args.guard_trial.read_text())
+        trials = loaded if isinstance(loaded, list) else [loaded]
+    rows = None if args.init else read_cached_rows()
+    used_cache = rows is not None
+    if rows is not None and args.guard_trial and expiry_guard_needed(rows, trials, time.time()):
+        rows = None
+        used_cache = False
+    if rows is None:
+        rows = read_live_rows(values, args, trials)
+    result = report(rows)
+    result["inventory_source"] = "shared_cache" if used_cache else "direct_qb"
+    result["incomplete"] = [dict(state=r["state"], downloaded=r["downloaded"],
+                                 uploaded=r["uploaded"], progress=r["progress"],
+                                 tracker_active=bool(r["tracker"])) for r in rows if r["progress"] < 1]
+    print(json.dumps(result), flush=True)
     if args.schedule:
         if rate_hold(Path("/root/.config/ptool/audiences-rate.json"), time.time()):
             return

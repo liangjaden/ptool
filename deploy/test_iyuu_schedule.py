@@ -3,6 +3,7 @@ import importlib.util
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 spec=importlib.util.spec_from_file_location("iyuu",pathlib.Path(__file__).with_name("iyuu-schedule.py"))
 iyuu=importlib.util.module_from_spec(spec)
@@ -13,6 +14,40 @@ class Schedule(unittest.TestCase):
         self.assertEqual(iyuu.split_tags("site:hh,_xseed_pending, iyuu-managed"),
                          ["site:hh", "_xseed_pending", "iyuu-managed"])
         self.assertEqual(iyuu.split_tags(""), [])
+
+    def test_shared_inventory_rows_are_used_when_fresh(self):
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "inventory.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()), "rid": 3,
+                "server_state": {"free_space_on_disk": 10},
+                "torrents": {
+                    "a": {"hash": "a", "category": "_iyuu",
+                          "tags": "site:hh,_xseed", "state": "stalledUP"},
+                    "b": {"hash": "b", "category": "_brush",
+                          "tags": "site:hh", "state": "stalledUP"},
+                },
+            }))
+            with mock.patch.object(iyuu, "CACHE", path):
+                rows = iyuu.read_cached_rows()
+            self.assertEqual([item["hash"] for item in rows], ["a", "b"])
+
+    def test_stale_shared_inventory_is_a_hold(self):
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "inventory.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()) - iyuu.CACHE_MAX_AGE - 1,
+                "server_state": {"free_space_on_disk": 10}, "torrents": {},
+            }))
+            with mock.patch.object(iyuu, "CACHE", path):
+                with self.assertRaisesRegex(RuntimeError, "stale"):
+                    iyuu.read_cached_rows()
 
     def test_schedule(self):
         now=dt.datetime(2026,12,23,4,20)
@@ -46,6 +81,27 @@ class Schedule(unittest.TestCase):
             db.close()
 
 class RetryPlan(unittest.TestCase):
+    def test_recovery_outcome_separates_confirmed_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iyuu.DIR=pathlib.Path(tmp)
+            path=iyuu.DIR/iyuu.RECOVERY_LOG
+            path.write_text("old result\n")
+            state={"recovery_log_offset":path.stat().st_size}
+            with path.open("a") as stream:
+                stream.write("Pending held: confirmed mismatch\n")
+            self.assertEqual(iyuu.recovery_outcome(state),"confirmed_mismatch_only")
+            with path.open("a") as stream:
+                stream.write("Error: xseed verification is unknown; keep it paused\n")
+            self.assertEqual(iyuu.recovery_outcome(state),"unknown")
+
+    def test_recovery_outcome_waits_for_new_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iyuu.DIR=pathlib.Path(tmp)
+            path=iyuu.DIR/iyuu.RECOVERY_LOG
+            path.write_text("already reviewed\n")
+            state={"recovery_log_offset":path.stat().st_size}
+            self.assertEqual(iyuu.recovery_outcome(state),"pending")
+
     def test_cache_only(self):
         now=dt.datetime(2026,12,24,10,0)
         start=int(now.timestamp())

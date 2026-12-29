@@ -44,6 +44,73 @@ class AllocationTest(unittest.TestCase):
         self.assertEqual(data["headroom_after_visible_clients_before_unseen_bytes"], 4 * 2**30)
         self.assertEqual(session.headers["Referer"], "http://localhost:8080/")
 
+    def test_shared_inventory_cache_avoids_a_second_qb_read(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cfg = folder / "ptool.toml"
+            cfg.write_text('sites = []\n[[clients]]\nname = "local"\n'
+                           'type = "qbittorrent"\nurl = "http://localhost:8080"\n'
+                           'brushMinDiskSpace = "50GiB"\n')
+            cache = folder / "inventory.json"
+            cache.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()), "rid": 4,
+                "server_state": {"free_space_on_disk": 54 * 2**30},
+                "torrents": {},
+            }))
+            with patch.object(snapshot, "client_lock") as lock, \
+                    patch.object(snapshot, "read_qingwa", return_value=None):
+                data = snapshot.snapshot(cfg, folder, cache, 900)
+            lock.assert_not_called()
+            self.assertEqual(data["inventory_source"]["kind"], "shared_cache")
+            self.assertEqual(data["inventory_source"]["rid"], 4)
+
+    def test_stale_shared_inventory_cache_fails_closed(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cfg = folder / "ptool.toml"
+            cfg.write_text('sites = []\n[[clients]]\nname = "local"\n'
+                           'type = "qbittorrent"\nurl = "http://localhost:8080"\n'
+                           'brushMinDiskSpace = "50GiB"\n')
+            cache = folder / "inventory.json"
+            cache.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()) - 901, "rid": 4,
+                "server_state": {"free_space_on_disk": 54 * 2**30},
+                "torrents": {},
+            }))
+            with self.assertRaisesRegex(ValueError, "stale"):
+                snapshot.snapshot(cfg, folder, cache, 900)
+
+    def test_active_resource_leases_reduce_capacity_headroom(self):
+        import time
+        from resource_lease import LeaseStore
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cfg = folder / "ptool.toml"
+            cfg.write_text('sites = []\n[[clients]]\nname = "local"\n'
+                           'type = "qbittorrent"\nurl = "http://localhost:8080"\n'
+                           'brushMinDiskSpace = "50GiB"\n')
+            cache = folder / "inventory.json"
+            cache.write_text(json.dumps({
+                "schema_version": 1, "full_update": True,
+                "observed_at": int(time.time()), "rid": 4,
+                "server_state": {"free_space_on_disk": 54 * 2**30},
+                "torrents": {},
+            }))
+            leases = folder / "leases.db"
+            with LeaseStore(leases) as store:
+                store.reserve("a", "assessment", "data", 2 * 2**30, 3600,
+                              now=int(time.time()))
+            with patch.object(snapshot, "read_qingwa", return_value=None):
+                data = snapshot.snapshot(cfg, folder, cache, 900, leases)
+            self.assertEqual(data["resource_leases"]["total_bytes"], 2 * 2**30)
+            plan = snapshot.global_allocation_plan(data, pressure_headroom_bytes=5 * 2**30)
+            self.assertEqual(plan["reserved_lease_bytes"], 2 * 2**30)
+            self.assertEqual(plan["headroom_bytes"], 2 * 2**30)
+
     def test_client_lock_is_released_after_observation(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "ptool.toml"

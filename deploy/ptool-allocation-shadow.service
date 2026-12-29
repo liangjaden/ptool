@@ -9,5 +9,5 @@ StateDirectory=ptool-allocation-shadow
 StateDirectoryMode=0700
 NoNewPrivileges=true
 ProtectSystem=strict
-ExecStart=/usr/bin/python3 -B /usr/local/lib/ptool-allocation-shadow/snapshot.py --config /root/.config/ptool/ptool.toml --output /var/lib/ptool-allocation-shadow
+ExecStart=/usr/bin/python3 -B /usr/local/lib/ptool-allocation-shadow/snapshot.py --config /root/.config/ptool/ptool.toml --output /var/lib/ptool-allocation-shadow --inventory-cache /var/lib/ptool-qb-inventory/inventory.json --inventory-cache-max-age 900 --lease-db /var/lib/ptool-allocation-shadow/resource-leases.db
 TimeoutStartSec=90
