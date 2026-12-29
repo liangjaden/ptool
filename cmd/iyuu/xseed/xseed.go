@@ -204,9 +204,6 @@ func xseed(cmd *cobra.Command, args []string) error {
 		} else {
 			log.Tracef("client %s has %d torrents", clientName, len(torrents))
 		}
-		if pendingOnly {
-			return reviewPending(cmd.Context(), clientInstance, clientName, torrents)
-		}
 		inventory[clientName] = map[string]int64{}
 		for _, t := range torrents {
 			inventory[clientName][t.InfoHash] = t.Size
@@ -215,6 +212,13 @@ func xseed(cmd *cobra.Command, args []string) error {
 			if err := recordInventoryBindings(cmd.Context(), clientName, torrents); err != nil {
 				return fmt.Errorf("record IYUU binding inventory for %s: %w", clientName, err)
 			}
+		}
+		// Pending review is a read-only qB maintenance path, but it still has a
+		// complete inventory. Record that inventory before reviewing held tasks so
+		// demand-driven reclaim can use the binding ledger even while new writes
+		// remain behind the review gate.
+		if pendingOnly {
+			return reviewPending(cmd.Context(), clientInstance, clientName, torrents)
 		}
 		sort.Slice(torrents, func(i, j int) bool {
 			if torrents[i].Size != torrents[j].Size {
